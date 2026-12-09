@@ -57,9 +57,9 @@
 **Description:** Cấu hình biến môi trường (`config.ts`) và tầng lưu trữ SQLite WAL (`schema.sql`, `repository.ts`): tách `last_fed_at` (nullable) & `hunger_updated_at`, thêm `peak_points`, `shield_broken`, `death_logs.recovery_hash` (có index + dọn bản ghi > 30 ngày), `server_meta.last_heartbeat_at` (bù thời gian downtime khi restart), SHA-256 cho token/recovery (Crockford Base32 12 ký tự = 60-bit), và batch transaction.
 
 **Acceptance criteria:**
-- [ ] Cá mới tạo có `last_fed_at = NULL`, `hunger_updated_at = created_at`, `peak_points = 0`, `shield_broken = 0`.
-- [ ] Khôi phục bằng `recoveryCode` xoay vòng `token_hash` trong 1 transaction; nếu cá đã chết vẫn tìm ra `death_logs` qua `recovery_hash`.
-- [ ] Khởi động lại DB sau downtime `> 60s` tự cộng bù downtime vào `hunger_updated_at` của cá sống.
+- [x] Cá mới tạo có `last_fed_at = NULL`, `hunger_updated_at = created_at`, `peak_points = 0`, `shield_broken = 0`.
+- [x] Khôi phục bằng `recoveryCode` xoay vòng `token_hash` trong 1 transaction; nếu cá đã chết vẫn tìm ra `death_logs` qua `recovery_hash`.
+- [x] Khởi động lại DB sau downtime `> 60s` tự cộng bù downtime vào `hunger_updated_at` của cá sống.
 
 **Verification:** `npm test -- tests/server/repository.test.ts`  
 **Dependencies:** Task 3  
@@ -70,9 +70,9 @@
 **Description:** Hiện thực lịch Giờ đi săn UTC+7 (5 phút đầu mỗi giờ chẵn + `DEV_MODE` override), Spatial Hash Grid (`cellSize = 300`, multi-cell AABB + canonical pair dedup), và động cơ chiến đấu xác định: khiên 1 chiều (`shield_broken = 1`), thứ tự đa va chạm xác định, lớn ăn nhỏ (`< 5` điểm = `+0`), bằng điểm đầu-đâm-nửa-sau-thân `-2` điểm (rơi `≤ 0` chết `'bitten'`), trực diện/mơ hồ hòa bật ra, và i-frames 2 giây có prune.
 
 **Acceptance criteria:**
-- [ ] Spatial Grid khớp 100% cặp va chạm với brute-force trên 200 cá nhiều kích cỡ (kể cả Bậc 6 `~276px`).
-- [ ] Khiên tân thủ không bao giờ bật lại sau khi `shield_broken = 1` dù cá bị cắn tụt xuống `< 20` điểm.
-- [ ] 3+ cá đụng cùng 1 tick xử lý xác định và bỏ qua cá đã chết trong tick; i-frames 2s chặn trừ điểm lặp và tự dọn bộ nhớ.
+- [x] Spatial Grid khớp 100% cặp va chạm với brute-force trên 200 cá nhiều kích cỡ (kể cả Bậc 6 `~276px`).
+- [x] Khiên tân thủ không bao giờ bật lại sau khi `shield_broken = 1` dù cá bị cắn tụt xuống `< 20` điểm.
+- [x] 3+ cá đụng cùng 1 tick xử lý xác định và bỏ qua cá đã chết trong tick; i-frames 2s chặn trừ điểm lặp và tự dọn bộ nhớ.
 
 **Verification:** `npm test -- tests/server/combat.test.ts`  
 **Dependencies:** Task 3  
@@ -83,9 +83,9 @@
 **Description:** Xây dựng `TankWorld` authoritative (`4000×2400`, vùng nước `80..2240`): giới hạn 1.000 cá (`TANK_FULL`), AI re-steer lệch pha (`6–10s` thường; `1.5–2.5s` lúc săn với bán kính hút `R(N)` & ngưỡng delta `2 px/s`), emit ngay khi bật tường, cho ăn atomic (ăn lần đầu ngay lập tức, cooldown 60s, 60 điểm/ngày UTC+7), quét chết đói 12h, BXH Top 10 (`points DESC, created_at ASC, id ASC`), gom 1 SQLite transaction/tick và script benchmark 1.000 cá.
 
 **Acceptance criteria:**
-- [ ] Cá mới tạo cho ăn lần đầu thành công ngay; lần 2 trong 60s bị `FEED_COOLDOWN`; lần 61 trong ngày UTC+7 hồi no nhưng `+0` điểm.
-- [ ] `npm run bench:sim` mô phỏng 1.000 cá trong Giờ đi săn đạt **p99 < 5ms/tick**.
-- [ ] Lượng motion update trung bình trong Giờ đi săn giữ ở mức lệch pha (~50–70 cá/tick @ 10Hz, không phải 1.000 cá/tick).
+- [x] Cá mới tạo cho ăn lần đầu thành công ngay; lần 2 trong 60s bị `FEED_COOLDOWN`; lần 61 trong ngày UTC+7 hồi no nhưng `+0` điểm.
+- [x] `npm run bench:sim` mô phỏng 1.000 cá trong Giờ đi săn đạt **p99 < 5ms/tick**.
+- [x] Lượng motion update trung bình trong Giờ đi săn giữ ở mức lệch pha (~50–70 cá/tick @ 10Hz, không phải 1.000 cá/tick).
 
 **Verification:** `npm test -- tests/server/world.test.ts` & `npm run bench:sim`  
 **Dependencies:** Task 4, Task 5  
@@ -96,9 +96,9 @@
 **Description:** Hiện thực đủ 7 REST routes + dev routes (`DEV_MODE=true`), Zod validation, `trustProxy` + `CF-Connecting-IP` rate limit (`15/h` tạo cá, `5/15m` recover/rotate), `WsHub` tối ưu 1-Buffer binary broadcast (5Hz/10Hz), hardening WS (`maxPayload: 4096`, `perMessageDeflate: false`, max 2000 global / 20 IP, `resume` 1 req/3s, backpressure `bufferedAmount`, `ws.ping()` 30s giữ tab `paused` sống qua Cloudflare 100s), và graceful shutdown flush SQLite.
 
 **Acceptance criteria:**
-- [ ] Đủ 7 API + trả `409 ALREADY_HAS_FISH` / `409 TANK_FULL` / `429 FEED_COOLDOWN` đúng hợp đồng; dev routes trả `404` khi `DEV_MODE` tắt.
-- [ ] `pause` ngừng gửi binary nhưng vẫn giữ sống kết nối qua heartbeat; `resume` bị rate-limit khi spam và trả `snapshot` kèm `serverNow`.
-- [ ] `ping` trả `pong` kèm `clientSentAt` & `now`.
+- [x] Đủ 7 API + trả `409 ALREADY_HAS_FISH` / `409 TANK_FULL` / `429 FEED_COOLDOWN` đúng hợp đồng; dev routes trả `404` khi `DEV_MODE` tắt.
+- [x] `pause` ngừng gửi binary nhưng vẫn giữ sống kết nối qua heartbeat; `resume` bị rate-limit khi spam và trả `snapshot` kèm `serverNow`.
+- [x] `ping` trả `pong` kèm `clientSentAt` & `serverNow`.
 
 **Verification:** `npm test -- tests/server/api.test.ts` & `npm run typecheck`  
 **Dependencies:** Task 6  
@@ -106,8 +106,8 @@
 **Estimated scope:** Medium (4 files)
 
 ### Checkpoint 2: Backend & 1,000-Fish Load Verified
-- [ ] Toàn bộ test `shared` + `server` xanh 100%
-- [ ] `npm run bench:sim` đạt `p99 < 5ms/tick` với 1.000 cá
+- [x] Toàn bộ test `shared` + `server` xanh 100%
+- [x] `npm run bench:sim` đạt `p99 < 5ms/tick` với 1.000 cá
 
 ---
 
