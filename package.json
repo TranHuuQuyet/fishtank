@@ -1,0 +1,49 @@
+{
+  "name": "asciifishtank",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "ASCII FishTank (asciifishtank.online) — Realtime multiplayer ASCII aquarium game",
+  "scripts": {
+    "dev": "concurrently -n server,client -c cyan,green \"npm:dev:server\" \"npm:dev:client\"",
+    "dev:server": "tsx watch src/server/index.ts",
+    "dev:client": "vite",
+    "build": "npm run build:server && npm run build:client",
+    "build:server": "rm -rf dist/server dist/shared && tsc -p tsconfig.build.json",
+    "build:client": "vite build",
+    "typecheck": "tsc -p tsconfig.shared.json --noEmit && tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json --noEmit",
+    "test": "vitest run",
+    "test:coverage": "COVERAGE_RUN=1 vitest run --coverage",
+    "test:watch": "vitest",
+    "lint": "eslint src tests vite.config.ts vitest.config.ts eslint.config.js",
+    "format": "prettier --write \"src/**/*.{ts,tsx,css,html}\" \"tests/**/*.ts\"",
+    "bench:sim": "tsx src/server/bench/simBench.ts",
+    "start": "node dist/server/index.js"
+  },
+  "dependencies": {
+    "@fastify/cors": "^11.0.0",
+    "@fastify/rate-limit": "^10.2.2",
+    "@fastify/static": "^11.0.0",
+    "better-sqlite3": "^11.9.1",
+    "fastify": "^5.2.2",
+    "preact": "^10.26.4",
+    "ws": "^8.18.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.22.0",
+    "@preact/preset-vite": "^2.10.1",
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.13.10",
+    "@types/ws": "^8.18.0",
+    "@vitest/coverage-v8": "^3.0.8",
+    "concurrently": "^9.1.2",
+    "eslint": "^9.22.0",
+    "prettier": "^3.5.3",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.26.1",
+    "vite": "^6.2.2",
+    "vitest": "^3.0.8"
+  }
+}
