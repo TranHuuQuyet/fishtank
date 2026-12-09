@@ -1,0 +1,33 @@
+# OS
+.DS_Store
+Thumbs.db
+
+# Dependencies & Build artifacts
+node_modules/
+dist/
+build/
+coverage/
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+
+# SQLite databases
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# Nexus Kit & AI Agent tooling (local workflow, do not commit)
+.specify/
+.agents/
+.cursor/
+.github/copilot-instructions.md
+.windsurfrules
+.clinerules
+AGENTS.md
+CLAUDE.md
