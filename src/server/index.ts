@@ -1,7 +1,9 @@
 import cors from '@fastify/cors';
 import rateLimit from '@fastify/rate-limit';
+import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
-import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { basename, dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ApiErrorResponse, MotionRecord } from '../shared/index.js';
 import { loadServerConfig, type ServerConfig } from './config.js';
@@ -23,10 +25,34 @@ export interface CreateServerAppOptions {
   readonly config?: ServerConfig;
   readonly repo?: FishRepository;
   readonly world?: TankWorld;
+  readonly staticDir?: string | false;
   readonly wsOptions?: {
     readonly resumeMinIntervalMs?: number;
     readonly heartbeatIntervalMs?: number;
   };
+}
+
+function resolveStaticClientDir(
+  optionDir: string | false | undefined,
+  configDir: string | undefined,
+): string | null {
+  if (optionDir === false) return null;
+  if (typeof optionDir === 'string') {
+    const abs = resolve(optionDir);
+    return existsSync(abs) ? abs : null;
+  }
+  if (configDir !== undefined) {
+    const abs = resolve(configDir);
+    return existsSync(abs) ? abs : null;
+  }
+  const currentDir = dirname(fileURLToPath(import.meta.url));
+  const parentDir = dirname(currentDir);
+  if (basename(parentDir) === 'dist') {
+    const siblingDist = resolve(parentDir, 'client');
+    if (existsSync(siblingDist)) return siblingDist;
+  }
+  const cwdDist = resolve(process.cwd(), 'dist/client');
+  return existsSync(cwdDist) ? cwdDist : null;
 }
 
 export interface RunningServer {
@@ -131,6 +157,41 @@ export async function createServerApp(options: CreateServerAppOptions = {}): Pro
   });
 
   registerHttpRoutes(app, { config, world, wsHub });
+
+  const staticRoot = resolveStaticClientDir(options.staticDir, config.clientDistDir);
+  if (staticRoot) {
+    await app.register(fastifyStatic, {
+      root: staticRoot,
+      prefix: '/',
+      wildcard: false,
+      index: ['index.html'],
+      cacheControl: false,
+      setHeaders: (reply, filePath) => {
+        const rel = relative(staticRoot, filePath).replace(/\\/g, '/');
+        reply.header('X-Content-Type-Options', 'nosniff');
+        reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+        if (rel.startsWith('assets/')) {
+          reply.header('Cache-Control', 'public, max-age=31536000, immutable');
+        } else if (rel.endsWith('.html')) {
+          reply.header('Cache-Control', 'no-cache');
+        } else {
+          reply.header('Cache-Control', 'public, max-age=3600');
+        }
+      },
+    });
+  }
+
+  app.setNotFoundHandler((req, reply) => {
+    const isApi =
+      req.url === '/api' || req.url.startsWith('/api/') || req.url.startsWith('/api?');
+    const body: ApiErrorResponse = {
+      code: 'NOT_FOUND',
+      message: isApi
+        ? 'Không tìm thấy endpoint API yêu cầu.'
+        : 'Không tìm thấy tài nguyên yêu cầu.',
+    };
+    return reply.status(404).send(body);
+  });
 
   let tickTimer: ReturnType<typeof setInterval> | null = null;
   let tickCount = 0;

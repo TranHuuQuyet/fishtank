@@ -29,6 +29,7 @@ function makeConfig(dbPath: string, overrides?: Partial<ServerConfig>): ServerCo
     allowedOrigin: undefined,
     devMode: false,
     devForceHunt: false,
+    clientDistDir: undefined,
     ...overrides,
   };
 }

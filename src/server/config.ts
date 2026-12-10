@@ -11,6 +11,7 @@ export interface ServerConfig {
   readonly allowedOrigin: string | undefined;
   readonly devMode: boolean;
   readonly devForceHunt: boolean;
+  readonly clientDistDir: string | undefined;
 }
 
 const emptyToUndefined = (val: unknown): unknown => {
@@ -50,6 +51,10 @@ const envSchema = z.object({
     .transform((val) => (val && val.trim().length > 0 ? val.trim() : undefined)),
   DEV_MODE: boolFromEnv,
   DEV_FORCE_HUNT: boolFromEnv,
+  CLIENT_DIST_DIR: z
+    .string()
+    .optional()
+    .transform((val) => (val && val.trim().length > 0 ? val.trim() : undefined)),
 });
 
 export function loadServerConfig(
@@ -66,5 +71,6 @@ export function loadServerConfig(
     allowedOrigin: parsed.ALLOWED_ORIGIN,
     devMode: parsed.DEV_MODE,
     devForceHunt: parsed.DEV_FORCE_HUNT,
+    clientDistDir: parsed.CLIENT_DIST_DIR,
   };
 }
