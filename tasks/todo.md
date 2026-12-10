@@ -117,9 +117,9 @@
 **Description:** Xây dựng tầng mạng client (`apiClient.ts` lưu token `localStorage` + nhận diện Safari iOS / in-app browser, `wsClient.ts` tự reconnect với exponential backoff + random jitter ±30%, đồng bộ offset đồng hồ bằng RTT/2, tự gửi `pause`/`resume` theo `visibilitychange`), `Camera2D` (pan/zoom/pinch-to-zoom/Follow), và `SpriteCache` lazy viewport + key `(id, tier, dir, hasShield)` + giới hạn **LRU 250** + evict khi cá chết.
 
 **Acceptance criteria:**
-- [ ] `SpriteCache` không vượt quá 250 entries, tự cập nhật khi `hasShield` đổi từ `true → false`, và xóa ngay khi nhận sự kiện `eat`/`die`.
-- [ ] `wsClient` tự gửi `pause`/`resume` khi đổi visibility và xác thực strict binary framing trước khi decode.
-- [ ] `Camera2D` giữ đúng điểm tâm zoom và bám mượt cá mục tiêu.
+- [x] `SpriteCache` không vượt quá 250 entries, tự cập nhật khi `hasShield` đổi từ `true → false`, và xóa ngay khi nhận sự kiện `eat`/`die`.
+- [x] `wsClient` tự gửi `pause`/`resume` khi đổi visibility và xác thực strict binary framing trước khi decode.
+- [x] `Camera2D` giữ đúng điểm tâm zoom và bám mượt cá mục tiêu.
 
 **Verification:** `npm test -- tests/client/render.test.ts` & `npm run typecheck`  
 **Dependencies:** Task 3, Task 7  
@@ -130,8 +130,8 @@
 **Description:** Xây dựng vòng lặp render Canvas 2D 60fps (`tankCanvas.ts`) với nội suy vận tốc, clamp biên mượt, frustum culling chỉ vẽ cá trong viewport (`dpr <= 2`), cảnh quan ASCII đại dương retro (`scenery.ts`: sóng mặt nước, đáy cát đá, san hô, rương kho báu, rong biển đung đưa, bọt khí `° o O`), hạt thức ăn rơi, hiệu ứng Giờ đi săn (viền đỏ nhẹ, `*!` khi cắn/ăn) và `touch-action: none` cho mobile.
 
 **Acceptance criteria:**
-- [ ] 100% cá, tên cá và cảnh quan vẽ trên Canvas 2D (0 DOM node per fish, 0 `innerHTML`).
-- [ ] Frustum culling hoạt động chính xác; pan 1 ngón & pinch-zoom 2 ngón không dính pull-to-refresh trên mobile.
+- [x] 100% cá, tên cá và cảnh quan vẽ trên Canvas 2D (0 DOM node per fish, 0 `innerHTML`).
+- [x] Frustum culling hoạt động chính xác; pan 1 ngón & pinch-zoom 2 ngón không dính pull-to-refresh trên mobile.
 
 **Verification:** `npm test -- tests/client/` & `npm run build`  
 **Dependencies:** Task 8  
@@ -142,9 +142,9 @@
 **Description:** Xây dựng giao diện Preact phía trên Canvas: `FishCreatorModal` (lưới 5×10, mũi tên `"Đầu / Miệng →"`, bảng phím chạm 32 ký tự đặc biệt cho mobile, xem trước lật trái/phải, nút "Tự ghép / Ngẫu nhiên", ô tên), `HudOverlay` (`asciifishtank.online • Server 1 • X/1000`, đồng hồ Giờ đi săn, nút Cho ăn 60s + thanh no 12h + `X/60` điểm ngày, nút Về cá của tôi + Follow, BXH Top 10 bấm bay camera), `RecoveryModal` (copy/nhập/xoay mã + cảnh báo iOS/in-app browser + xử lý phiên bị thu hồi `401`), `DeathLogModal` và thanh Spectator.
 
 **Acceptance criteria:**
-- [ ] Mobile `390×844` tạo được cá 5×10 hoàn toàn bằng chạm bảng phím 32 ký tự mà không vỡ bố cục.
-- [ ] Bấm cá trong Top 10 đưa camera tới ngay (nếu cá vừa chết thì thông báo nhẹ, không crash).
-- [ ] Thử đặt tên `<img src=x onerror=alert(1)>` hoặc Zalgo/RTL bị chặn/hiển thị an toàn tuyệt đối (0 XSS).
+- [x] Mobile `390×844` tạo được cá 5×10 hoàn toàn bằng chạm bảng phím 32 ký tự mà không vỡ bố cục.
+- [x] Bấm cá trong Top 10 đưa camera tới ngay (nếu cá vừa chết thì thông báo nhẹ, không crash).
+- [x] Thử đặt tên `<img src=x onerror=alert(1)>` hoặc Zalgo/RTL bị chặn/hiển thị an toàn tuyệt đối (0 XSS).
 
 **Verification:** `npm test && npm run build` + kiểm tra thực tế trình duyệt Desktop (`1440×900`) & Mobile (`390×844`)  
 **Dependencies:** Task 9  
@@ -152,7 +152,7 @@
 **Estimated scope:** Medium (6 nhỏ gọn, chỉ UI Preact)
 
 ### Checkpoint 3: End-to-End Desktop & Mobile Verification
-- [ ] Kiểm thử trình duyệt thật cả Desktop & Mobile với dev-mode 500–1.000 bot + Giờ đi săn, 0 lỗi console, 0 XSS
+- [x] Kiểm thử trình duyệt thật cả Desktop & Mobile với dev-mode 500–1.000 bot + Giờ đi săn, 0 lỗi console, 0 XSS
 
 ---
 
