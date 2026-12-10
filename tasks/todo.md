@@ -162,14 +162,14 @@
 **Description:** Cấu hình `@fastify/static` phục vụ `dist/client` ở production (`/assets/*` gắn `Cache-Control: public, max-age=31536000, immutable`, `index.html` gắn `Cache-Control: no-cache`), tạo `Dockerfile` multi-stage `node:22-slim` (glibc khớp `better-sqlite3`, non-root `node` sở hữu `/data`), `docker-compose.yml` + `deploy/Caddyfile` dùng **Cloudflare Origin Certificate (`Full Strict`)**, và `docs/DEPLOY_AWS.md` (Lightsail Singapore, Cloudflare firewall, Budget alert, backup WAL bằng `VACUUM INTO`).
 
 **Acceptance criteria:**
-- [ ] `npm run build && npm start` phục vụ đồng thời UI, REST API và WebSocket trên cùng 1 cổng (same-origin) với đúng header `Cache-Control`.
-- [ ] `Dockerfile` dùng `node:22-slim` ở cả 2 stage, chạy user non-root và có healthcheck `/api/health`.
-- [ ] `docs/DEPLOY_AWS.md` hướng dẫn đầy đủ từng bước cấu hình `asciifishtank.online` + Cloudflare Origin Cert + online SQLite backup (`VACUUM INTO`).
+- [x] `npm run build && npm start` phục vụ đồng thời UI, REST API và WebSocket trên cùng 1 cổng (same-origin) với đúng header `Cache-Control`.
+- [x] `Dockerfile` dùng `node:22-slim` ở cả 2 stage, chạy user non-root và có healthcheck `/api/health`.
+- [x] `docs/DEPLOY_AWS.md` hướng dẫn đầy đủ từng bước cấu hình `asciifishtank.online` + Cloudflare Origin Cert + online SQLite backup (`VACUUM INTO`).
 
 **Verification:** `npm run lint && npm run typecheck && npm test && npm run build` + chạy thử `npm start` cục bộ  
 **Dependencies:** Task 10  
-**Files likely touched:** `src/server/index.ts`, `Dockerfile`, `docker-compose.yml`, `deploy/Caddyfile`, `docs/DEPLOY_AWS.md`  
-**Estimated scope:** Medium (5 files)
+**Files likely touched:** `src/server/index.ts`, `Dockerfile`, `docker-compose.yml`, `deploy/Caddyfile`, `infra/terraform/*`, `docs/DEPLOY_AWS.md`  
+**Estimated scope:** Medium (5+ files)
 
 ### Checkpoint 4: Release Ready
-- [ ] Toàn bộ tiêu chí trong `SPEC.md` đạt 100%, sẵn sàng deploy `asciifishtank.online`
+- [x] Toàn bộ tiêu chí trong `SPEC.md` đạt 100%, sẵn sàng deploy `asciifishtank.online`
