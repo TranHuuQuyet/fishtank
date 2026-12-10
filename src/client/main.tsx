@@ -1,7 +1,8 @@
-// Placeholder client entrypoint for Phase 1 bootstrap (full client implemented in Spec 003).
 import { render } from 'preact';
+import './styles/main.css';
+import { App } from './ui/App.js';
 
 const root = document.getElementById('app');
 if (root) {
-  render(<main>ASCII FishTank — asciifishtank.online</main>, root);
+  render(<App />, root);
 }
