@@ -22,6 +22,18 @@ coverage/
 *.sqlite-shm
 *.db
 
+# Terraform IaC state & local vars (never commit!)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+
+# TLS Origin Certificates & SSH private keys (never commit!)
+deploy/certs/*.pem
+deploy/certs/*.key
+*.pem
+
 # Nexus Kit & AI Agent tooling (local workflow, do not commit)
 .specify/
 .agents/

@@ -1,0 +1,55 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: fishtank-app
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 15s
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOST: 0.0.0.0
+      SERVER_ID: ${SERVER_ID:-server-1}
+      DB_PATH: /data/fishtank.sqlite
+      MAX_FISH: ${MAX_FISH:-1000}
+      TRUST_CF_HEADER: ${TRUST_CF_HEADER:-true}
+      ALLOWED_ORIGIN: ${ALLOWED_ORIGIN:-https://asciifishtank.online}
+      DEV_MODE: "false"
+      DEV_FORCE_HUNT: "false"
+    volumes:
+      - fishtank_data:/data
+    expose:
+      - "3000"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: fishtank-caddy
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./deploy/certs:/etc/caddy/certs:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  fishtank_data:
+  caddy_data:
+  caddy_config:
