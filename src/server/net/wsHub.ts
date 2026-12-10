@@ -3,10 +3,13 @@ import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
 import {
+  ALLOWED_EMOTES,
+  STEER_MIN_INTERVAL_MS,
   encodeMotionBatch,
   type MotionBatch,
   type WsServerMessage,
 } from '../../shared/index.js';
+import { hashSecret } from '../db/repository.js';
 import type { TankWorld } from '../sim/world.js';
 import { resolveClientIp } from './clientIp.js';
 
@@ -24,13 +27,19 @@ const wsClientMessageSchema = z.discriminatedUnion('t', [
   z.object({ t: z.literal('pause') }),
   z.object({ t: z.literal('resume') }),
   z.object({ t: z.literal('ping'), clientSentAt: z.number().finite() }),
+  z.object({ t: z.literal('auth'), token: z.string().min(1).max(256) }),
+  z.object({ t: z.literal('steer'), x: z.number().finite(), y: z.number().finite() }),
+  z.object({ t: z.literal('dash') }),
+  z.object({ t: z.literal('emote'), emote: z.enum(ALLOWED_EMOTES) }),
 ]);
 
 interface ClientState {
   readonly ws: WebSocket;
   readonly ip: string;
+  tokenHash: string | null;
   paused: boolean;
   lastResumeAt: number;
+  lastSteerAt: number;
   missedPongs: number;
   msgWindowStart: number;
   msgCountInWindow: number;
@@ -220,8 +229,10 @@ export class WsHub {
     const state: ClientState = {
       ws,
       ip,
+      tokenHash: null,
       paused: false,
       lastResumeAt: now, // prevents immediate double-snapshot right after initial connect snapshot
+      lastSteerAt: 0,
       missedPongs: 0,
       msgWindowStart: now,
       msgCountInWindow: 0,
@@ -308,6 +319,46 @@ export class WsHub {
         serverNow: now,
       };
       safeSend(state.ws, JSON.stringify(pong), false);
+      return;
+    }
+
+    if (msg.t === 'auth') {
+      const trimmed = msg.token.trim();
+      state.tokenHash = trimmed.length > 0 ? hashSecret(trimmed) : null;
+      return;
+    }
+
+    if (msg.t === 'steer') {
+      if (!state.tokenHash) return;
+      if (now - state.lastSteerAt < STEER_MIN_INTERVAL_MS) return;
+      state.lastSteerAt = now;
+      this.world.steerFish(state.tokenHash, msg.x, msg.y, now);
+      return;
+    }
+
+    if (msg.t === 'dash') {
+      if (!state.tokenHash) return;
+      const res = this.world.dashFish(state.tokenHash, now);
+      if (res.ok) {
+        this.broadcastJson({
+          t: 'dash',
+          fishId: res.fishId,
+          cooldownEndsAt: res.cooldownEndsAt,
+        });
+      }
+      return;
+    }
+
+    if (msg.t === 'emote') {
+      if (!state.tokenHash) return;
+      const res = this.world.emoteFish(state.tokenHash, msg.emote, now);
+      if (res.ok) {
+        this.broadcastJson({
+          t: 'emote',
+          fishId: res.fishId,
+          emote: res.emote,
+        });
+      }
     }
   }
 

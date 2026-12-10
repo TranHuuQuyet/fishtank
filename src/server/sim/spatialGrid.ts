@@ -164,4 +164,57 @@ export class SpatialHashGrid<T extends SpatialEntity> {
     }
     return pairs;
   }
+
+  /**
+   * Fast O(1)-average broadphase + AABB lookup for small world collectibles & NPC prey against inserted fish.
+   * Optional predicate allows tier-gated prey queries without skipping eligible larger fish.
+   */
+  findFirstOverlap(
+    x: number,
+    y: number,
+    halfW: number,
+    halfH: number,
+    predicate?: (entity: T) => boolean,
+  ): T | null {
+    const inv = this.invCellSize;
+    const maxCol = this.cols - 1;
+    const maxRow = this.rows - 1;
+
+    let minCx = Math.floor((x - halfW) * inv);
+    let maxCx = Math.floor((x + halfW) * inv);
+    let minCy = Math.floor((y - halfH) * inv);
+    let maxCy = Math.floor((y + halfH) * inv);
+
+    if (minCx < 0) minCx = 0;
+    else if (minCx > maxCol) minCx = maxCol;
+    if (maxCx < 0) maxCx = 0;
+    else if (maxCx > maxCol) maxCx = maxCol;
+    if (minCy < 0) minCy = 0;
+    else if (minCy > maxRow) minCy = maxRow;
+    if (maxCy < 0) maxCy = 0;
+    else if (maxCy > maxRow) maxCy = maxRow;
+
+    const cols = this.cols;
+    const cells = this.cells;
+
+    for (let cy = minCy; cy <= maxCy; cy += 1) {
+      const rowOffset = cy * cols;
+      for (let cx = minCx; cx <= maxCx; cx += 1) {
+        const items = cells[rowOffset + cx]!;
+        const len = items.length;
+        for (let i = 0; i < len; i += 1) {
+          const entity = items[i]!;
+          if (
+            Math.abs(entity.x - x) <= entity.width * 0.5 + halfW &&
+            Math.abs(entity.y - y) <= entity.height * 0.5 + halfH &&
+            (!predicate || predicate(entity))
+          ) {
+            return entity;
+          }
+        }
+      }
+    }
+
+    return null;
+  }
 }

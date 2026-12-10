@@ -1,20 +1,34 @@
 import {
   BASE_SWIM_SPEED,
   DAILY_FEED_POINTS_CAP,
+  DASH_COOLDOWN_MS,
+  DASH_DURATION_MS,
+  DASH_SPEED_MULTIPLIER,
+  EMOTE_COOLDOWN_MS,
   FEED_COOLDOWN_MS,
   FLOOR_BOTTOM_Y,
   HUNT_SPEED_MULTIPLIER,
   HUNT_STEER_MAX_MS,
   HUNT_STEER_MIN_MS,
   MAX_FISH_PER_SERVER,
+  MAX_WILD_PREY,
+  MAX_WORLD_PELLETS,
   NORMAL_STEER_MAX_MS,
   NORMAL_STEER_MIN_MS,
+  PELLET_POINTS,
+  PLANKTON_RAIN_FEED_BONUS,
+  PLANKTON_RAIN_FEED_COOLDOWN_MS,
   SHIELD_BREAK_POINTS,
   SIDE_MARGIN,
   SPATIAL_GRID_CELL_SIZE,
   STARVATION_MS,
+  STEER_ARRIVAL_RADIUS,
   STEER_EPSILON_V,
+  STEER_HOLD_MS,
+  STEER_SPEED_MULTIPLIER,
   WATER_TOP_Y,
+  WILD_PREY_MIN_PLAYER_POINTS,
+  WILD_PREY_POINTS,
   WORLD_HEIGHT,
   WORLD_WIDTH,
   computeFishHitbox,
@@ -24,16 +38,23 @@ import {
   validateFishName,
   type ApiErrorCode,
   type CreateFishResponse,
+  type EmoteKind,
   type FeedFishResponse,
   type FishCompactTuple,
   type FishSelf,
   type HuntScheduleState,
   type LeaderboardEntry,
+  type LikeFishResponse,
   type MeResponse,
   type MotionBatch,
   type MotionRecord,
+  type PelletCompactTuple,
+  type PelletKindCode,
+  type PlanktonRainState,
   type RecoverResponse,
   type RotateRecoveryResponse,
+  type WildPreyCompactTuple,
+  type WildPreyKindCode,
   type WsServerMessage,
 } from '../../shared/index.js';
 import {
@@ -48,7 +69,13 @@ import {
   type TickFishMutation,
 } from '../db/repository.js';
 import { resolveHuntingTick, syncFishHitbox, updateShieldStatuses } from './combat.js';
-import { getHuntScheduleState, getUtc7DateString, type DevHuntOverride } from './schedule.js';
+import {
+  getHuntScheduleState,
+  getPlanktonRainState,
+  getUtc7DateString,
+  type DevHuntOverride,
+  type DevRainOverride,
+} from './schedule.js';
 import { SpatialHashGrid } from './spatialGrid.js';
 
 const STARVE_SWEEP_INTERVAL_MS = 10_000;
@@ -56,6 +83,72 @@ const SNAPSHOT_INTERVAL_MS = 30_000;
 const HEARTBEAT_CHECKPOINT_INTERVAL_MS = 30_000;
 const PRUNE_INTERVAL_MS = 3_600_000;
 const LEADERBOARD_TOP_N = 10;
+const PELLET_SPAWN_INTERVAL_MS = 1800;
+const PELLET_RAIN_SPAWN_INTERVAL_MS = 800;
+const INITIAL_PELLET_COUNT = 36;
+const WILD_PREY_SPAWN_INTERVAL_MS = 2200;
+const WILD_PREY_RAIN_SPAWN_INTERVAL_MS = 1000;
+const WILD_SYNC_INTERVAL_MS = 1200;
+const INITIAL_WILD_PREY_COUNT = 32;
+const MAX_RARE_WILD_PREY = 5;
+const LIKE_DEDUP_TTL_MS = 86_400_000;
+const MAX_LIKE_DEDUP_ENTRIES = 10_000;
+
+interface WildPreySpec {
+  readonly speed: number;
+  readonly halfW: number;
+  readonly halfH: number;
+  readonly fleeRadius: number;
+}
+
+const WILD_PREY_SPECS: readonly [WildPreySpec, WildPreySpec, WildPreySpec] = [
+  { speed: 52, halfW: 17, halfH: 9, fleeRadius: 0 }, // 0: Minnow (+1, Tier 1+)
+  { speed: 78, halfW: 24, halfH: 11, fleeRadius: 165 }, // 1: Sardine (+3, Tier 2+)
+  { speed: 102, halfW: 32, halfH: 17, fleeRadius: 205 }, // 2: Glowing Rare (+8, Tier 3+)
+] as const;
+
+interface WorldPellet {
+  readonly id: number;
+  readonly kind: PelletKindCode;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+}
+
+interface WildPrey {
+  readonly id: number;
+  readonly kind: WildPreyKindCode;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  nextSteerAt: number;
+  nextFleeCheckAt: number;
+  dirty: boolean;
+}
+
+function toPelletCompactTuple(p: WorldPellet): PelletCompactTuple {
+  return [
+    p.id,
+    p.kind,
+    Math.round(p.x * 10) / 10,
+    Math.round(p.y * 10) / 10,
+    Math.round(p.vx * 10) / 10,
+    Math.round(p.vy * 10) / 10,
+  ];
+}
+
+function toWildPreyCompactTuple(p: WildPrey): WildPreyCompactTuple {
+  return [
+    p.id,
+    p.kind,
+    Math.round(p.x * 10) / 10,
+    Math.round(p.y * 10) / 10,
+    Math.round(p.vx * 10) / 10,
+    Math.round(p.vy * 10) / 10,
+  ];
+}
 
 export type WorldOpResult<T> =
   | { readonly ok: true; readonly value: T }
@@ -95,6 +188,7 @@ export function toFishSelf(fish: LiveFish): FishSelf {
     heightLines: fish.heightLines,
     points: fish.points,
     peakPoints: fish.peakPoints,
+    likes: fish.likes,
     shieldBroken: fish.shieldBroken,
     dailyPtsFed: fish.dailyPtsFed,
     dailyPtsDay: fish.dailyPtsDay,
@@ -120,6 +214,7 @@ export function toFishCompactTuple(fish: LiveFish): FishCompactTuple {
     Math.round(fish.y * 10) / 10,
     Math.round(fish.vx * 10) / 10,
     Math.round(fish.vy * 10) / 10,
+    fish.likes,
   ];
 }
 
@@ -135,7 +230,9 @@ export class TankWorld {
   private readonly spatialGrid = new SpatialHashGrid<LiveFish>(SPATIAL_GRID_CELL_SIZE);
 
   private devHuntOverride: DevHuntOverride | null;
+  private devRainOverride: DevRainOverride | null = null;
   private lastHuntActive: boolean;
+  private lastRainActive: boolean;
   private lastStarveSweepAt: number;
   private lastSnapshotAt: number;
   private lastHeartbeatAt: number;
@@ -145,6 +242,14 @@ export class TankWorld {
   private readonly pendingUpdatedIds = new Set<number>();
   private readonly pendingDeadIds = new Set<number>();
   private readonly pendingDeathLogs = new Map<string, DeathLogInsert>();
+  private readonly pellets: WorldPellet[] = [];
+  private readonly wildPrey: WildPrey[] = [];
+  private readonly recentLikes = new Map<string, number>();
+  private nextPelletId = 1;
+  private nextWildPreyId = 1;
+  private lastPelletSpawnAt: number;
+  private lastWildSpawnAt: number;
+  private lastWildSyncAt: number;
 
   constructor(options: TankWorldOptions) {
     this.repo = options.repo;
@@ -161,6 +266,7 @@ export class TankWorld {
 
     const initialHunt = getHuntScheduleState(now, this.devHuntOverride);
     this.lastHuntActive = initialHunt.isHunting;
+    this.lastRainActive = getPlanktonRainState(now, this.devRainOverride).active;
 
     const loaded = this.repo.loadAllFish(this.serverId);
     const steerMin = this.lastHuntActive ? HUNT_STEER_MIN_MS : NORMAL_STEER_MIN_MS;
@@ -175,7 +281,19 @@ export class TankWorld {
     this.lastSnapshotAt = now;
     this.lastHeartbeatAt = now;
     this.lastPruneAt = now;
-    this.lastLeaderboardSignature = this.computeLeaderboardSignature(this.getLeaderboard());
+    this.lastPelletSpawnAt = now;
+    this.lastWildSpawnAt = now;
+    this.lastWildSyncAt = now;
+    for (let i = 0; i < INITIAL_PELLET_COUNT; i += 1) {
+      this.spawnPellet(null);
+    }
+    for (let i = 0; i < INITIAL_WILD_PREY_COUNT; i += 1) {
+      this.spawnWildPrey(null, now);
+    }
+    this.lastLeaderboardSignature = this.computeCombinedLeaderboardSignature(
+      this.getLeaderboard(),
+      this.getTopLiked(),
+    );
   }
 
   get fishCount(): number {
@@ -188,6 +306,29 @@ export class TankWorld {
 
   getHuntState(nowMs: number): HuntScheduleState {
     return getHuntScheduleState(nowMs, this.devHuntOverride);
+  }
+
+  getRainState(nowMs: number): PlanktonRainState {
+    return getPlanktonRainState(nowMs, this.devRainOverride);
+  }
+
+  setDevRain(
+    active: boolean,
+    durationSec: number | undefined,
+    nowMs: number,
+  ): { readonly rain: PlanktonRainState; readonly changed: boolean } {
+    const endsAt =
+      durationSec !== undefined && durationSec > 0 ? nowMs + durationSec * 1000 : null;
+    const x = Math.round(WORLD_WIDTH * 0.5 + (this.rng() - 0.5) * 1400);
+    const y = Math.round((WATER_TOP_Y + FLOOR_BOTTOM_Y) * 0.5 + (this.rng() - 0.5) * 600);
+    this.devRainOverride = { active, endsAt, x, y };
+
+    const rain = this.getRainState(nowMs);
+    const changed = rain.active !== this.lastRainActive;
+    if (changed) {
+      this.lastRainActive = rain.active;
+    }
+    return { rain, changed };
   }
 
   setDevHunt(
@@ -302,6 +443,7 @@ export class TankWorld {
       height: hb.height,
       points: 0,
       peakPoints: 0,
+      likes: 0,
       shieldBroken: false,
       dailyPtsFed: 0,
       dailyPtsDay: today,
@@ -314,6 +456,12 @@ export class TankWorld {
       vy,
       nextSteerAt: nowMs + this.randomRange(steerMin, steerMax),
       motionDirty: false,
+      steerTargetX: null,
+      steerTargetY: null,
+      steerUntil: 0,
+      dashUntil: 0,
+      dashCooldownUntil: 0,
+      lastEmoteAt: 0,
     };
 
     this.fishesById.set(id, live);
@@ -358,14 +506,21 @@ export class TankWorld {
       };
     }
 
+    const rainActive = this.getRainState(nowMs).active;
+    const effectiveCooldownMs = rainActive ? PLANKTON_RAIN_FEED_COOLDOWN_MS : FEED_COOLDOWN_MS;
+    const feedGain = rainActive ? PLANKTON_RAIN_FEED_BONUS : 1;
+
     if (fish.lastFedAt !== null) {
       const elapsed = nowMs - fish.lastFedAt;
-      if (elapsed < FEED_COOLDOWN_MS) {
+      if (elapsed < effectiveCooldownMs) {
+        const cooldownSec = Math.round(effectiveCooldownMs / 1000);
         return {
           ok: false,
           code: 'FEED_COOLDOWN',
-          message: 'Cá đang tiêu hóa, vui lòng đợi hết thời gian chờ 60 giây.',
-          retryAfterMs: FEED_COOLDOWN_MS - elapsed,
+          message: rainActive
+            ? `Mưa Phù Du: vui lòng đợi hết ${cooldownSec} giây chờ giữa mỗi lần vớt mồi.`
+            : `Cá đang tiêu hóa, vui lòng đợi hết thời gian chờ ${cooldownSec} giây.`,
+          retryAfterMs: effectiveCooldownMs - elapsed,
         };
       }
     }
@@ -373,18 +528,18 @@ export class TankWorld {
     const today = getUtc7DateString(nowMs);
     const nextDailyPtsDay = today;
     let nextDailyPtsFed = fish.dailyPtsDay === today ? fish.dailyPtsFed : 0;
-    let pointsAdded = 0;
+    const remainingDaily = Math.max(0, DAILY_FEED_POINTS_CAP - nextDailyPtsFed);
+    const pointsAdded = Math.min(feedGain, remainingDaily);
     let nextPoints = fish.points;
     let nextPeakPoints = fish.peakPoints;
     let nextShieldBroken = fish.shieldBroken;
 
-    if (nextDailyPtsFed < DAILY_FEED_POINTS_CAP) {
-      pointsAdded = 1;
-      nextPoints += 1;
+    if (pointsAdded > 0) {
+      nextPoints += pointsAdded;
       if (nextPoints > nextPeakPoints) {
         nextPeakPoints = nextPoints;
       }
-      nextDailyPtsFed += 1;
+      nextDailyPtsFed += pointsAdded;
       if (nextPoints >= SHIELD_BREAK_POINTS) {
         nextShieldBroken = true;
       }
@@ -418,7 +573,7 @@ export class TankWorld {
       value: {
         fish: toFishSelf(fish),
         pointsAdded,
-        cooldownEndsAt: nowMs + FEED_COOLDOWN_MS,
+        cooldownEndsAt: nowMs + effectiveCooldownMs,
         feedEvent: {
           t: 'feed',
           fishId: fish.id,
@@ -544,6 +699,139 @@ export class TankWorld {
     return this.repo.acknowledgeDeathLog(tokenHash);
   }
 
+  steerFish(tokenHash: string, targetX: number, targetY: number, nowMs: number): boolean {
+    const fishId = this.fishIdByTokenHash.get(tokenHash);
+    if (fishId === undefined) return false;
+    const fish = this.fishesById.get(fishId);
+    if (!fish) return false;
+    if (!Number.isFinite(targetX) || !Number.isFinite(targetY)) return false;
+
+    const minX = SIDE_MARGIN + fish.width * 0.5;
+    const maxX = WORLD_WIDTH - SIDE_MARGIN - fish.width * 0.5;
+    const minY = WATER_TOP_Y + fish.height * 0.5;
+    const maxY = FLOOR_BOTTOM_Y - fish.height * 0.5;
+    const clampedX = Math.max(minX, Math.min(maxX, targetX));
+    const clampedY = Math.max(minY, Math.min(maxY, targetY));
+    fish.steerTargetX = clampedX;
+    fish.steerTargetY = clampedY;
+    fish.steerUntil = nowMs + STEER_HOLD_MS;
+
+    const dx = clampedX - fish.x;
+    const dy = clampedY - fish.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist > 1) {
+      const speed = this.computeFishSpeed(fish, this.lastHuntActive, nowMs);
+      fish.vx = (dx / dist) * speed;
+      fish.vy = (dy / dist) * speed;
+      fish.motionDirty = true;
+    }
+    return true;
+  }
+
+  dashFish(
+    tokenHash: string,
+    nowMs: number,
+  ):
+    | { readonly ok: true; readonly fishId: number; readonly cooldownEndsAt: number }
+    | { readonly ok: false; readonly retryAfterMs: number } {
+    const fishId = this.fishIdByTokenHash.get(tokenHash);
+    if (fishId === undefined) return { ok: false, retryAfterMs: 0 };
+    const fish = this.fishesById.get(fishId);
+    if (!fish) return { ok: false, retryAfterMs: 0 };
+
+    if (nowMs < fish.dashCooldownUntil) {
+      return { ok: false, retryAfterMs: fish.dashCooldownUntil - nowMs };
+    }
+
+    fish.dashUntil = nowMs + DASH_DURATION_MS;
+    fish.dashCooldownUntil = nowMs + DASH_COOLDOWN_MS;
+
+    const mag = Math.hypot(fish.vx, fish.vy);
+    const dirX = mag > 0.1 ? fish.vx / mag : 1;
+    const dirY = mag > 0.1 ? fish.vy / mag : 0;
+    const dashSpeed = this.computeFishSpeed(fish, this.lastHuntActive, nowMs);
+    fish.vx = dirX * dashSpeed;
+    fish.vy = dirY * dashSpeed;
+    fish.motionDirty = true;
+
+    return { ok: true, fishId: fish.id, cooldownEndsAt: fish.dashCooldownUntil };
+  }
+
+  emoteFish(
+    tokenHash: string,
+    emote: EmoteKind,
+    nowMs: number,
+  ): { readonly ok: true; readonly fishId: number; readonly emote: EmoteKind } | { readonly ok: false } {
+    const fishId = this.fishIdByTokenHash.get(tokenHash);
+    if (fishId === undefined) return { ok: false };
+    const fish = this.fishesById.get(fishId);
+    if (!fish) return { ok: false };
+    if (nowMs - fish.lastEmoteAt < EMOTE_COOLDOWN_MS) return { ok: false };
+
+    fish.lastEmoteAt = nowMs;
+    return { ok: true, fishId: fish.id, emote };
+  }
+
+  likeFish(
+    targetFishId: number,
+    clientIp: string,
+    voterTokenHash: string | undefined,
+    nowMs: number,
+  ): WorldOpResult<LikeFishResponse> {
+    const target = this.fishesById.get(targetFishId);
+    if (!target) {
+      return { ok: false, code: 'NOT_FOUND', message: 'Không tìm thấy con cá này trong bể.' };
+    }
+    if (voterTokenHash && target.tokenHash === voterTokenHash) {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        message: 'Bạn không thể tự thả tim cho cá của chính mình.',
+      };
+    }
+
+    // Only trust tokenHash as voter identity if it belongs to a registered living fish;
+    // forged/unknown/revoked X-Player-Token headers fall back to client IP to prevent like spam!
+    const isVerifiedLiveVoter =
+      voterTokenHash !== undefined && this.fishIdByTokenHash.has(voterTokenHash);
+    const effectiveVoterKey = isVerifiedLiveVoter ? `tok:${voterTokenHash}` : `ip:${clientIp}`;
+    const dedupKey = `${effectiveVoterKey}:${targetFishId}`;
+    const prevExpiry = this.recentLikes.get(dedupKey);
+    if (prevExpiry !== undefined && prevExpiry > nowMs) {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        message: 'Bạn đã thả tim cho con cá này trong hôm nay rồi.',
+      };
+    }
+
+    // DB-first increment
+    this.repo.incrementFishLikes(targetFishId);
+    target.likes += 1;
+    this.leaderboardDirtyFlag = true;
+
+    if (this.recentLikes.size >= MAX_LIKE_DEDUP_ENTRIES) {
+      const targetSize = Math.floor(MAX_LIKE_DEDUP_ENTRIES * 0.8);
+      for (const [k, exp] of this.recentLikes) {
+        if (exp <= nowMs || this.recentLikes.size > targetSize) {
+          this.recentLikes.delete(k);
+        }
+        if (this.recentLikes.size <= targetSize) break;
+      }
+    }
+    this.recentLikes.set(dedupKey, nowMs + LIKE_DEDUP_TTL_MS);
+
+    return { ok: true, value: { fishId: target.id, likes: target.likes } };
+  }
+
+  get pelletCount(): number {
+    return this.pellets.length;
+  }
+
+  get wildPreyCount(): number {
+    return this.wildPrey.length;
+  }
+
   seedBotFish(count: number, nowMs: number): number {
     const allowed = Math.min(count, Math.max(0, this.maxFish - this.fishesById.size));
     if (allowed === 0) return 0;
@@ -600,6 +888,7 @@ export class TankWorld {
       const fish: LiveFish = {
         ...rec,
         id,
+        likes: 0,
         width: hb.width,
         height: hb.height,
         nextSteerAt:
@@ -609,6 +898,12 @@ export class TankWorld {
             this.lastHuntActive ? HUNT_STEER_MAX_MS : NORMAL_STEER_MAX_MS,
           ),
         motionDirty: false,
+        steerTargetX: null,
+        steerTargetY: null,
+        steerUntil: 0,
+        dashUntil: 0,
+        dashCooldownUntil: 0,
+        lastEmoteAt: 0,
       };
       this.fishesById.set(id, fish);
       this.fishIdByTokenHash.set(rec.tokenHash, id);
@@ -647,23 +942,62 @@ export class TankWorld {
       id: f.id,
       name: f.name,
       points: f.points,
+      likes: f.likes,
       tier: getTierForPoints(f.points).tier,
       createdAt: f.createdAt,
     }));
   }
 
-  consumeLeaderboardIfChanged(): LeaderboardEntry[] | null {
+  getTopLiked(): LeaderboardEntry[] {
+    const top: LiveFish[] = [];
+    for (const fish of this.fishesById.values()) {
+      if (fish.likes <= 0) continue;
+      let insertAt = top.length;
+      for (let i = 0; i < top.length; i += 1) {
+        const cur = top[i]!;
+        const better =
+          fish.likes > cur.likes ||
+          (fish.likes === cur.likes &&
+            (fish.points > cur.points ||
+              (fish.points === cur.points && fish.id < cur.id)));
+        if (better) {
+          insertAt = i;
+          break;
+        }
+      }
+      if (insertAt < LEADERBOARD_TOP_N) {
+        top.splice(insertAt, 0, fish);
+        if (top.length > LEADERBOARD_TOP_N) {
+          top.pop();
+        }
+      }
+    }
+    return top.map((f) => ({
+      id: f.id,
+      name: f.name,
+      points: f.points,
+      likes: f.likes,
+      tier: getTierForPoints(f.points).tier,
+      createdAt: f.createdAt,
+    }));
+  }
+
+  consumeLeaderboardIfChanged(): {
+    readonly leaderboard: LeaderboardEntry[];
+    readonly topLiked: LeaderboardEntry[];
+  } | null {
     if (!this.leaderboardDirtyFlag) {
       return null;
     }
     this.leaderboardDirtyFlag = false;
-    const board = this.getLeaderboard();
-    const sig = this.computeLeaderboardSignature(board);
+    const leaderboard = this.getLeaderboard();
+    const topLiked = this.getTopLiked();
+    const sig = this.computeCombinedLeaderboardSignature(leaderboard, topLiked);
     if (sig === this.lastLeaderboardSignature) {
       return null;
     }
     this.lastLeaderboardSignature = sig;
-    return board;
+    return { leaderboard, topLiked };
   }
 
   getSnapshotMessage(nowMs: number): WsServerMessage {
@@ -683,8 +1017,12 @@ export class TankWorld {
         floorBottom: FLOOR_BOTTOM_Y,
       },
       hunt: this.getHuntState(nowMs),
+      rain: this.getRainState(nowMs),
       fish: tuples,
+      pellets: this.pellets.map(toPelletCompactTuple),
+      wildPrey: this.wildPrey.map(toWildPreyCompactTuple),
       leaderboard: this.getLeaderboard(),
+      topLiked: this.getTopLiked(),
     };
   }
 
@@ -707,6 +1045,9 @@ export class TankWorld {
         points: f.points,
         peakPoints: f.peakPoints,
         shieldBroken: f.shieldBroken,
+        dailyPtsFed: f.dailyPtsFed,
+        dailyPtsDay: f.dailyPtsDay,
+        hungerUpdatedAt: f.hungerUpdatedAt,
         x: f.x,
         y: f.y,
         vx: f.vx,
@@ -769,13 +1110,31 @@ export class TankWorld {
       }
     }
 
+    const rainState = this.getRainState(nowMs);
+    if (rainState.active !== this.lastRainActive) {
+      this.lastRainActive = rainState.active;
+      events.push({ t: 'rain_state', rain: rainState, serverNow: nowMs });
+    }
+
     const fishCount = this.fishesById.size;
     const huntRadius = Math.max(500, Math.min(1600, 450 + Math.sqrt(fishCount) * 35));
     const centerX = WORLD_WIDTH * 0.5;
     const centerY = (WATER_TOP_Y + FLOOR_BOTTOM_Y) * 0.5;
 
-    // 1. Advance positions, wall bounces, and staggered re-steer
+    // 1. Advance positions, wall bounces, active lure steering, dash decay & staggered AI re-steer
     for (const fish of this.fishesById.values()) {
+      // Decay active dash back to normal speed smoothly
+      if (fish.dashUntil > 0 && nowMs >= fish.dashUntil) {
+        fish.dashUntil = 0;
+        const mag = Math.hypot(fish.vx, fish.vy);
+        if (mag > 0.1) {
+          const normalSpeed = this.computeFishSpeed(fish, isHunting, nowMs);
+          fish.vx = (fish.vx / mag) * normalSpeed;
+          fish.vy = (fish.vy / mag) * normalSpeed;
+          fish.motionDirty = true;
+        }
+      }
+
       fish.x += fish.vx * dtSec;
       fish.y += fish.vy * dtSec;
 
@@ -809,6 +1168,35 @@ export class TankWorld {
         fish.motionDirty = true;
       }
 
+      // Click-to-Lure active steering (reverts seamlessly to auto-swim on arrival or after 6s)
+      if (fish.steerTargetX !== null && fish.steerTargetY !== null) {
+        const dx = fish.steerTargetX - fish.x;
+        const dy = fish.steerTargetY - fish.y;
+        const dist = Math.hypot(dx, dy);
+        if (nowMs >= fish.steerUntil || dist <= STEER_ARRIVAL_RADIUS) {
+          fish.steerTargetX = null;
+          fish.steerTargetY = null;
+          const mag = Math.hypot(fish.vx, fish.vy);
+          if (mag > 0.1) {
+            const cruiseSpeed = this.computeFishSpeed(fish, isHunting, nowMs);
+            fish.vx = (fish.vx / mag) * cruiseSpeed;
+            fish.vy = (fish.vy / mag) * cruiseSpeed;
+            fish.motionDirty = true;
+          }
+          fish.nextSteerAt = nowMs + this.randomRange(1500, 3500);
+        } else {
+          const speed = this.computeFishSpeed(fish, isHunting, nowMs);
+          const nextVx = (dx / dist) * speed;
+          const nextVy = (dy / dist) * speed;
+          if (Math.abs(nextVx - fish.vx) + Math.abs(nextVy - fish.vy) >= STEER_EPSILON_V) {
+            fish.vx = nextVx;
+            fish.vy = nextVy;
+            fish.motionDirty = true;
+          }
+          continue;
+        }
+      }
+
       if (nowMs >= fish.nextSteerAt) {
         const prevVx = fish.vx;
         const prevVy = fish.vy;
@@ -818,6 +1206,7 @@ export class TankWorld {
           centerX,
           centerY,
           huntRadius,
+          nowMs,
         );
         fish.vx = nextVel.vx;
         fish.vy = nextVel.vy;
@@ -829,6 +1218,237 @@ export class TankWorld {
           );
         if (Math.abs(fish.vx - prevVx) + Math.abs(fish.vy - prevVy) >= STEER_EPSILON_V) {
           fish.motionDirty = true;
+        }
+      }
+    }
+
+    // 1b. Floating collectibles (Shrimp ,~>, Star (★), Pearl (@)) & 3-tier Wild NPC Prey
+    const pelletInterval = rainState.active
+      ? PELLET_RAIN_SPAWN_INTERVAL_MS
+      : PELLET_SPAWN_INTERVAL_MS;
+    if (
+      this.pellets.length < MAX_WORLD_PELLETS &&
+      nowMs - this.lastPelletSpawnAt >= pelletInterval
+    ) {
+      this.lastPelletSpawnAt = nowMs;
+      const spawned = this.spawnPellet(rainState.active ? rainState : null);
+      events.push({ t: 'pellet_spawn', pellet: toPelletCompactTuple(spawned) });
+    }
+
+    const wildInterval = rainState.active
+      ? WILD_PREY_RAIN_SPAWN_INTERVAL_MS
+      : WILD_PREY_SPAWN_INTERVAL_MS;
+    if (
+      this.wildPrey.length < MAX_WILD_PREY &&
+      nowMs - this.lastWildSpawnAt >= wildInterval
+    ) {
+      this.lastWildSpawnAt = nowMs;
+      const spawned = this.spawnWildPrey(rainState.active ? rainState : null, nowMs);
+      events.push({ t: 'wild_spawn', prey: toWildPreyCompactTuple(spawned) });
+    }
+
+    const hasPlayers = this.fishesById.size > 0;
+    const needGridForPreyOrPellets =
+      hasPlayers && (this.pellets.length > 0 || this.wildPrey.length > 0);
+    if (needGridForPreyOrPellets) {
+      this.spatialGrid.clear();
+      for (const fish of this.fishesById.values()) {
+        this.spatialGrid.insert(fish);
+      }
+    }
+
+    let today: string | null = null;
+    if (this.pellets.length > 0) {
+      for (let i = this.pellets.length - 1; i >= 0; i -= 1) {
+        const p = this.pellets[i]!;
+        p.x += p.vx * dtSec;
+        p.y += p.vy * dtSec;
+        if (p.x < SIDE_MARGIN + 20) {
+          p.x = SIDE_MARGIN + 20;
+          p.vx = Math.abs(p.vx);
+        } else if (p.x > WORLD_WIDTH - SIDE_MARGIN - 20) {
+          p.x = WORLD_WIDTH - SIDE_MARGIN - 20;
+          p.vx = -Math.abs(p.vx);
+        }
+        if (p.y < WATER_TOP_Y + 24) {
+          p.y = WATER_TOP_Y + 24;
+          p.vy = Math.abs(p.vy);
+        } else if (p.y > FLOOR_BOTTOM_Y - 24) {
+          p.y = FLOOR_BOTTOM_Y - 24;
+          p.vy = p.kind === 2 ? 0 : -Math.abs(p.vy) * 0.5;
+        }
+
+        const eatenBy = hasPlayers ? this.spatialGrid.findFirstOverlap(p.x, p.y, 18, 18) : null;
+
+        if (eatenBy) {
+          if (today === null) {
+            today = getUtc7DateString(nowMs);
+          }
+          if (eatenBy.dailyPtsDay !== today) {
+            eatenBy.dailyPtsDay = today;
+            eatenBy.dailyPtsFed = 0;
+          }
+          const rawValue = PELLET_POINTS[p.kind];
+          const remaining = Math.max(0, DAILY_FEED_POINTS_CAP - eatenBy.dailyPtsFed);
+          const bonus = Math.min(rawValue, remaining);
+          if (bonus > 0) {
+            eatenBy.points += bonus;
+            if (eatenBy.points > eatenBy.peakPoints) {
+              eatenBy.peakPoints = eatenBy.points;
+            }
+            eatenBy.dailyPtsFed += bonus;
+            if (eatenBy.points >= SHIELD_BREAK_POINTS) {
+              eatenBy.shieldBroken = true;
+            }
+            syncFishHitbox(eatenBy);
+            this.leaderboardDirtyFlag = true;
+          }
+          eatenBy.hungerUpdatedAt = nowMs;
+          this.pendingUpdatedIds.add(eatenBy.id);
+          this.pellets.splice(i, 1);
+          events.push({
+            t: 'pellet_eat',
+            pelletId: p.id,
+            fishId: eatenBy.id,
+            points: eatenBy.points,
+            bonus,
+            kind: p.kind,
+            x: Math.round(p.x * 10) / 10,
+            y: Math.round(p.y * 10) / 10,
+          });
+        }
+      }
+    }
+
+    // 1c. Wild NPC Prey movement, Flee AI (tier 1 & 2), 24/7 tier-gated eating (NEVER hurts player)
+    if (this.wildPrey.length > 0) {
+      for (let i = this.wildPrey.length - 1; i >= 0; i -= 1) {
+        const prey = this.wildPrey[i]!;
+        const spec = WILD_PREY_SPECS[prey.kind];
+        const minPlayerPts = WILD_PREY_MIN_PLAYER_POINTS[prey.kind];
+
+        prey.x += prey.vx * dtSec;
+        prey.y += prey.vy * dtSec;
+
+        const minX = SIDE_MARGIN + spec.halfW + 10;
+        const maxX = WORLD_WIDTH - SIDE_MARGIN - spec.halfW - 10;
+        const minY = WATER_TOP_Y + spec.halfH + 14;
+        const maxY = FLOOR_BOTTOM_Y - spec.halfH - 18;
+        if (prey.x < minX) {
+          prey.x = minX;
+          prey.vx = Math.abs(prey.vx);
+          prey.dirty = true;
+        } else if (prey.x > maxX) {
+          prey.x = maxX;
+          prey.vx = -Math.abs(prey.vx);
+          prey.dirty = true;
+        }
+        if (prey.y < minY) {
+          prey.y = minY;
+          prey.vy = Math.abs(prey.vy);
+          prey.dirty = true;
+        } else if (prey.y > maxY) {
+          prey.y = maxY;
+          prey.vy = -Math.abs(prey.vy);
+          prey.dirty = true;
+        }
+
+        // Flee reflex for Sardines & Glowing Rare prey when an eligible predator approaches
+        if (hasPlayers && spec.fleeRadius > 0 && nowMs >= prey.nextFleeCheckAt) {
+          prey.nextFleeCheckAt = nowMs + 250;
+          const threat = this.spatialGrid.findFirstOverlap(
+            prey.x,
+            prey.y,
+            spec.fleeRadius,
+            spec.fleeRadius,
+            (f) => f.points >= minPlayerPts,
+          );
+          if (threat) {
+            let fx = prey.x - threat.x;
+            let fy = prey.y - threat.y;
+            const dist = Math.hypot(fx, fy);
+            if (dist < 0.1) {
+              fx = prey.vx >= 0 ? 1 : -1;
+              fy = 0;
+            } else {
+              fx /= dist;
+              fy /= dist;
+            }
+            const fleeSpeed = spec.speed * 1.28;
+            prey.vx = fx * fleeSpeed;
+            prey.vy = fy * fleeSpeed * 0.85;
+            prey.nextSteerAt = nowMs + 1400;
+            prey.dirty = true;
+          }
+        }
+
+        if (nowMs >= prey.nextSteerAt) {
+          const angle = this.rng() * Math.PI * 2;
+          prey.vx = Math.cos(angle) * spec.speed;
+          prey.vy = Math.sin(angle) * spec.speed * 0.55;
+          prey.nextSteerAt = nowMs + this.randomRange(2500, 5200);
+          prey.dirty = true;
+        }
+
+        if (hasPlayers) {
+          const eatenBy = this.spatialGrid.findFirstOverlap(
+            prey.x,
+            prey.y,
+            spec.halfW + 6,
+            spec.halfH + 6,
+            (f) => f.points >= minPlayerPts,
+          );
+          if (eatenBy) {
+            if (today === null) {
+              today = getUtc7DateString(nowMs);
+            }
+            if (eatenBy.dailyPtsDay !== today) {
+              eatenBy.dailyPtsDay = today;
+              eatenBy.dailyPtsFed = 0;
+            }
+            const rawValue = WILD_PREY_POINTS[prey.kind];
+            const remaining = Math.max(0, DAILY_FEED_POINTS_CAP - eatenBy.dailyPtsFed);
+            const bonus = Math.min(rawValue, remaining);
+            if (bonus > 0) {
+              eatenBy.points += bonus;
+              if (eatenBy.points > eatenBy.peakPoints) {
+                eatenBy.peakPoints = eatenBy.points;
+              }
+              eatenBy.dailyPtsFed += bonus;
+              if (eatenBy.points >= SHIELD_BREAK_POINTS) {
+                eatenBy.shieldBroken = true;
+              }
+              syncFishHitbox(eatenBy);
+              this.leaderboardDirtyFlag = true;
+            }
+            eatenBy.hungerUpdatedAt = nowMs;
+            this.pendingUpdatedIds.add(eatenBy.id);
+            this.wildPrey.splice(i, 1);
+            events.push({
+              t: 'wild_eat',
+              preyId: prey.id,
+              fishId: eatenBy.id,
+              points: eatenBy.points,
+              bonus,
+              kind: prey.kind,
+              x: Math.round(prey.x * 10) / 10,
+              y: Math.round(prey.y * 10) / 10,
+            });
+          }
+        }
+      }
+
+      if (nowMs - this.lastWildSyncAt >= WILD_SYNC_INTERVAL_MS) {
+        this.lastWildSyncAt = nowMs;
+        const synced: WildPreyCompactTuple[] = [];
+        for (const prey of this.wildPrey) {
+          if (prey.dirty) {
+            prey.dirty = false;
+            synced.push(toWildPreyCompactTuple(prey));
+          }
+        }
+        if (synced.length > 0) {
+          events.push({ t: 'wild_sync', prey: synced });
         }
       }
     }
@@ -975,15 +1595,119 @@ export class TankWorld {
     return { vx, vy };
   }
 
+  private computeFishSpeed(fish: LiveFish, isHunting: boolean, nowMs: number): number {
+    const tier = getTierForPoints(fish.points);
+    const huntMul = isHunting ? HUNT_SPEED_MULTIPLIER : 1;
+    const steerMul =
+      fish.steerTargetX !== null && fish.steerUntil > nowMs ? STEER_SPEED_MULTIPLIER : 1;
+    const dashMul = fish.dashUntil > nowMs ? DASH_SPEED_MULTIPLIER : 1;
+    return BASE_SWIM_SPEED * tier.speedMultiplier * huntMul * steerMul * dashMul;
+  }
+
+  private spawnPellet(activeRain: PlanktonRainState | null): WorldPellet {
+    const roll = this.rng();
+    let kind: PelletKindCode = 0; // shrimp (+1)
+    if (roll >= 0.9) kind = 2; // pearl (+5)
+    else if (roll >= 0.68) kind = 1; // star (+2)
+
+    let x: number;
+    let y: number;
+    let vx: number;
+    let vy: number;
+
+    if (activeRain) {
+      const angle = this.rng() * Math.PI * 2;
+      const dist = Math.sqrt(this.rng()) * (activeRain.radius - 40);
+      x = Math.max(SIDE_MARGIN + 40, Math.min(WORLD_WIDTH - SIDE_MARGIN - 40, activeRain.x + Math.cos(angle) * dist));
+      y = Math.max(WATER_TOP_Y + 40, Math.min(FLOOR_BOTTOM_Y - 40, activeRain.y + Math.sin(angle) * dist));
+      vx = (this.rng() - 0.5) * 14;
+      vy = 10 + this.rng() * 14;
+    } else if (kind === 2) {
+      // Pearl pops out from the Sunken Treasure Chest near center seabed!
+      x = WORLD_WIDTH * 0.5 + (this.rng() - 0.5) * 240;
+      y = FLOOR_BOTTOM_Y - 75 - this.rng() * 60;
+      vx = (this.rng() - 0.5) * 16;
+      vy = -8 - this.rng() * 10;
+    } else if (kind === 1) {
+      // Golden star drifts down from surface
+      x = this.randomRange(SIDE_MARGIN + 80, WORLD_WIDTH - SIDE_MARGIN - 80);
+      y = WATER_TOP_Y + 40 + this.rng() * 260;
+      vx = (this.rng() - 0.5) * 14;
+      vy = 12 + this.rng() * 12;
+    } else {
+      // Little shrimp cruises gently across mid-water
+      x = this.randomRange(SIDE_MARGIN + 80, WORLD_WIDTH - SIDE_MARGIN - 80);
+      y = this.randomRange(WATER_TOP_Y + 120, FLOOR_BOTTOM_Y - 140);
+      vx = (this.rng() < 0.5 ? -1 : 1) * (14 + this.rng() * 16);
+      vy = (this.rng() - 0.5) * 8;
+    }
+
+    const pellet: WorldPellet = { id: this.nextPelletId++, kind, x, y, vx, vy };
+    this.pellets.push(pellet);
+    return pellet;
+  }
+
+  private spawnWildPrey(activeRain: PlanktonRainState | null, nowMs: number): WildPrey {
+    let rareCount = 0;
+    for (const existing of this.wildPrey) {
+      if (existing.kind === 2) rareCount += 1;
+    }
+
+    const roll = this.rng();
+    let kind: WildPreyKindCode = 0;
+    const rareThreshold = activeRain ? 0.8 : 0.88;
+    if (rareCount < MAX_RARE_WILD_PREY && roll >= rareThreshold) {
+      kind = 2;
+    } else if (roll >= 0.45) {
+      kind = 1;
+    }
+
+    const spec = WILD_PREY_SPECS[kind];
+    let x: number;
+    let y: number;
+    if (activeRain) {
+      const angle = this.rng() * Math.PI * 2;
+      const dist = Math.sqrt(this.rng()) * (activeRain.radius - 40);
+      x = Math.max(
+        SIDE_MARGIN + 60,
+        Math.min(WORLD_WIDTH - SIDE_MARGIN - 60, activeRain.x + Math.cos(angle) * dist),
+      );
+      y = Math.max(
+        WATER_TOP_Y + 60,
+        Math.min(FLOOR_BOTTOM_Y - 80, activeRain.y + Math.sin(angle) * dist),
+      );
+    } else {
+      x = this.randomRange(SIDE_MARGIN + 90, WORLD_WIDTH - SIDE_MARGIN - 90);
+      y = this.randomRange(WATER_TOP_Y + 110, FLOOR_BOTTOM_Y - 120);
+    }
+
+    const angle = this.rng() * Math.PI * 2;
+    const vx = Math.cos(angle) * spec.speed;
+    const vy = Math.sin(angle) * spec.speed * 0.55;
+    const prey: WildPrey = {
+      id: this.nextWildPreyId++,
+      kind,
+      x,
+      y,
+      vx,
+      vy,
+      nextSteerAt: nowMs + this.randomRange(2000, 4800),
+      nextFleeCheckAt: nowMs + Math.floor(this.rng() * 250),
+      dirty: false,
+    };
+    this.wildPrey.push(prey);
+    return prey;
+  }
+
   private pickSteerVelocity(
     fish: LiveFish,
     isHunting: boolean,
     centerX: number,
     centerY: number,
     huntRadius: number,
+    nowMs: number,
   ): { vx: number; vy: number } {
-    const tier = getTierForPoints(fish.points);
-    const speed = BASE_SWIM_SPEED * tier.speedMultiplier * (isHunting ? HUNT_SPEED_MULTIPLIER : 1);
+    const speed = this.computeFishSpeed(fish, isHunting, nowMs);
     const randAngle = this.rng() * Math.PI * 2;
     let dx = Math.cos(randAngle);
     let dy = Math.sin(randAngle) * 0.6;
@@ -1006,7 +1730,12 @@ export class TankWorld {
     };
   }
 
-  private computeLeaderboardSignature(board: readonly LeaderboardEntry[]): string {
-    return board.map((e) => `${e.id}:${e.points}`).join('|');
+  private computeCombinedLeaderboardSignature(
+    board: readonly LeaderboardEntry[],
+    topLiked: readonly LeaderboardEntry[],
+  ): string {
+    const ptsSig = board.map((e) => `${e.id}:${e.points}:${e.likes}`).join('|');
+    const likeSig = topLiked.map((e) => `${e.id}:${e.likes}`).join('|');
+    return `${ptsSig}#${likeSig}`;
   }
 }

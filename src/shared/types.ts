@@ -32,10 +32,40 @@ export interface FishPreset {
 }
 
 export type DeathCause = 'starved' | 'eaten' | 'bitten';
+export type PelletKind = 'shrimp' | 'star' | 'pearl';
+export type PelletKindCode = 0 | 1 | 2;
+export type WildPreyKindCode = 0 | 1 | 2;
+export type EmoteKind = '♥' | '!' | '?' | 'zzz';
+
+/**
+ * Compact wire tuple for floating collectibles:
+ * [id, kindCode (0=shrimp, 1=star, 2=pearl), x, y, vx, vy]
+ */
+export type PelletCompactTuple = readonly [
+  id: number,
+  kind: PelletKindCode,
+  x: number,
+  y: number,
+  vx: number,
+  vy: number,
+];
+
+/**
+ * Compact wire tuple for living Wild NPC Prey (RAM-only, eatable 24/7 by bigger player fish):
+ * [id, kindCode (0=minnow +1, 1=sardine +3, 2=lantern +8), x, y, vx, vy]
+ */
+export type WildPreyCompactTuple = readonly [
+  id: number,
+  kind: WildPreyKindCode,
+  x: number,
+  y: number,
+  vx: number,
+  vy: number,
+];
 
 /**
  * Compact wire tuple for snapshot payloads:
- * [id, name, asciiGrid, points, createdAt, shieldBroken, x, y, vx, vy]
+ * [id, name, asciiGrid, points, createdAt, shieldBroken, x, y, vx, vy, likes]
  */
 export type FishCompactTuple = readonly [
   id: number,
@@ -48,6 +78,7 @@ export type FishCompactTuple = readonly [
   y: number,
   vx: number,
   vy: number,
+  likes: number,
 ];
 
 export interface FishSelf {
@@ -59,6 +90,7 @@ export interface FishSelf {
   readonly heightLines: number;
   readonly points: number;
   readonly peakPoints: number;
+  readonly likes: number;
   readonly shieldBroken: boolean;
   readonly dailyPtsFed: number;
   readonly dailyPtsDay: string;
@@ -86,6 +118,7 @@ export interface LeaderboardEntry {
   readonly id: number;
   readonly name: string;
   readonly points: number;
+  readonly likes: number;
   readonly tier: EvolutionTier['tier'];
   readonly createdAt: number;
 }
@@ -94,6 +127,15 @@ export interface HuntScheduleState {
   readonly isHunting: boolean;
   readonly nextHuntAt: number;
   readonly huntEndsAt: number | null;
+}
+
+export interface PlanktonRainState {
+  readonly active: boolean;
+  readonly x: number;
+  readonly y: number;
+  readonly radius: number;
+  readonly endsAt: number | null;
+  readonly nextRainAt: number;
 }
 
 export interface WorldBoundsInfo {
@@ -180,12 +222,21 @@ export interface RotateRecoveryResponse {
   readonly recoveryCode: string;
 }
 
+export interface LikeFishResponse {
+  readonly fishId: number;
+  readonly likes: number;
+}
+
 // --- WebSocket JSON Messages ---
 
 export type WsClientMessage =
   | { readonly t: 'pause' }
   | { readonly t: 'resume' }
-  | { readonly t: 'ping'; readonly clientSentAt: number };
+  | { readonly t: 'ping'; readonly clientSentAt: number }
+  | { readonly t: 'auth'; readonly token: string }
+  | { readonly t: 'steer'; readonly x: number; readonly y: number }
+  | { readonly t: 'dash' }
+  | { readonly t: 'emote'; readonly emote: EmoteKind };
 
 export type WsServerMessage =
   | {
@@ -195,8 +246,12 @@ export type WsServerMessage =
       readonly maxFish: number;
       readonly world: WorldBoundsInfo;
       readonly hunt: HuntScheduleState;
+      readonly rain: PlanktonRainState;
       readonly fish: readonly FishCompactTuple[];
+      readonly pellets: readonly PelletCompactTuple[];
+      readonly wildPrey: readonly WildPreyCompactTuple[];
       readonly leaderboard: readonly LeaderboardEntry[];
+      readonly topLiked: readonly LeaderboardEntry[];
     }
   | { readonly t: 'spawn'; readonly fish: FishCompactTuple }
   | {
@@ -231,6 +286,37 @@ export type WsServerMessage =
       readonly killerId?: number;
       readonly killerPoints?: number;
     }
+  | { readonly t: 'dash'; readonly fishId: number; readonly cooldownEndsAt: number }
+  | { readonly t: 'emote'; readonly fishId: number; readonly emote: EmoteKind }
+  | { readonly t: 'like'; readonly fishId: number; readonly likes: number }
+  | { readonly t: 'pellet_spawn'; readonly pellet: PelletCompactTuple }
+  | {
+      readonly t: 'pellet_eat';
+      readonly pelletId: number;
+      readonly fishId: number;
+      readonly points: number;
+      readonly bonus: number;
+      readonly kind: PelletKindCode;
+      readonly x: number;
+      readonly y: number;
+    }
+  | { readonly t: 'wild_spawn'; readonly prey: WildPreyCompactTuple }
+  | { readonly t: 'wild_sync'; readonly prey: readonly WildPreyCompactTuple[] }
+  | {
+      readonly t: 'wild_eat';
+      readonly preyId: number;
+      readonly fishId: number;
+      readonly points: number;
+      readonly bonus: number;
+      readonly kind: WildPreyKindCode;
+      readonly x: number;
+      readonly y: number;
+    }
   | { readonly t: 'hunt_state'; readonly hunt: HuntScheduleState; readonly serverNow: number }
-  | { readonly t: 'leaderboard'; readonly leaderboard: readonly LeaderboardEntry[] }
+  | { readonly t: 'rain_state'; readonly rain: PlanktonRainState; readonly serverNow: number }
+  | {
+      readonly t: 'leaderboard';
+      readonly leaderboard: readonly LeaderboardEntry[];
+      readonly topLiked: readonly LeaderboardEntry[];
+    }
   | { readonly t: 'pong'; readonly clientSentAt: number; readonly serverNow: number };

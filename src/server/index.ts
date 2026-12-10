@@ -157,7 +157,11 @@ export async function createServerApp(options: CreateServerAppOptions = {}): Pro
         const changedBoard = world.consumeLeaderboardIfChanged();
         if (changedBoard) {
           lastLeaderboardPushAt = now;
-          wsHub.broadcastJson({ t: 'leaderboard', leaderboard: changedBoard });
+          wsHub.broadcastJson({
+            t: 'leaderboard',
+            leaderboard: changedBoard.leaderboard,
+            topLiked: changedBoard.topLiked,
+          });
         }
       }
 

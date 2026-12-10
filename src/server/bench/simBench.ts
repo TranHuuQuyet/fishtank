@@ -31,8 +31,8 @@ function runScenario(scenario: string, equalPoints: number | null): BenchSummary
       return (seed - 1) / 2147483646;
     };
 
-    // Start at odd UTC+7 hour (21:30 UTC+7) so warm-up keeps all 1,000 fish alive
-    const warmStartMs = Date.parse('2026-12-09T14:30:00.000Z');
+    // Start at peaceful slot (21:12 UTC+7, neither 15m hunt nor 5m rain) so warm-up keeps all 1,000 fish alive
+    const warmStartMs = Date.parse('2026-12-09T14:12:00.000Z');
     const world = new TankWorld({
       repo,
       serverId: 'server-1',

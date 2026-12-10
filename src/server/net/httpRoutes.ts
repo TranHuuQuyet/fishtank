@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { ApiErrorCode, ApiErrorResponse, HealthResponse } from '../../shared/index.js';
 import type { ServerConfig } from '../config.js';
+import { hashSecret } from '../db/repository.js';
 import type { TankWorld } from '../sim/world.js';
 import { resolveClientIp } from './clientIp.js';
 import type { WsHub } from './wsHub.js';
@@ -15,6 +16,10 @@ const recoverBodySchema = z.object({
   recoveryCode: z.string().min(1).max(64),
 });
 
+const fishIdParamSchema = z.object({
+  id: z.coerce.number().int().positive(),
+});
+
 const devSeedBodySchema = z.object({
   count: z.number().int().min(1).max(1000),
 });
@@ -22,6 +27,11 @@ const devSeedBodySchema = z.object({
 const devHuntBodySchema = z.object({
   active: z.boolean(),
   durationSec: z.number().int().min(1).max(3600).optional(),
+});
+
+const devRainBodySchema = z.object({
+  active: z.boolean(),
+  durationSec: z.number().int().min(1).max(600).optional(),
 });
 
 export interface HttpRouteDeps {
@@ -261,6 +271,42 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
     },
   );
 
+  app.post(
+    '/api/fish/:id/like',
+    {
+      config: {
+        rateLimit: {
+          max: 30,
+          timeWindow: '1 hour',
+          keyGenerator: ipKeyGenerator,
+        },
+      },
+    },
+    async (req, reply) => {
+      const parsed = fishIdParamSchema.safeParse(req.params);
+      if (!parsed.success) {
+        const err: ApiErrorResponse = { code: 'INVALID_INPUT', message: 'ID cá không hợp lệ.' };
+        return reply.status(400).send(err);
+      }
+
+      const token = extractPlayerToken(req);
+      const tokenHash = token ? hashSecret(token) : undefined;
+      const clientIp = extractClientIp(req, config.trustCfHeader);
+      const result = world.likeFish(parsed.data.id, clientIp, tokenHash, Date.now());
+      if (!result.ok) {
+        const err: ApiErrorResponse = { code: result.code, message: result.message };
+        return reply.status(httpStatusForError(result.code)).send(err);
+      }
+
+      wsHub.broadcastJson({
+        t: 'like',
+        fishId: result.value.fishId,
+        likes: result.value.likes,
+      });
+      return reply.status(200).send(result.value);
+    },
+  );
+
   if (config.devMode) {
     app.post('/api/dev/seed', async (req, reply) => {
       const parsed = devSeedBodySchema.safeParse(req.body);
@@ -289,6 +335,23 @@ export function registerHttpRoutes(app: FastifyInstance, deps: HttpRouteDeps): v
         wsHub.broadcastJson({ t: 'hunt_state', hunt, serverNow: now });
       }
       return reply.status(200).send({ hunt });
+    });
+
+    app.post('/api/dev/rain', async (req, reply) => {
+      const parsed = devRainBodySchema.safeParse(req.body);
+      if (!parsed.success) {
+        const err: ApiErrorResponse = {
+          code: 'INVALID_INPUT',
+          message: 'Payload rain không hợp lệ.',
+        };
+        return reply.status(400).send(err);
+      }
+      const now = Date.now();
+      const { rain, changed } = world.setDevRain(parsed.data.active, parsed.data.durationSec, now);
+      if (changed) {
+        wsHub.broadcastJson({ t: 'rain_state', rain, serverNow: now });
+      }
+      return reply.status(200).send({ rain });
     });
   }
 }

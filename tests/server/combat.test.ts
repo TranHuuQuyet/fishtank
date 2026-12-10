@@ -7,7 +7,11 @@ import {
 } from '../../src/shared/index.js';
 import type { LiveFish } from '../../src/server/db/repository.js';
 import { resolveHuntingTick, type CombatBox } from '../../src/server/sim/combat.js';
-import { getHuntScheduleState, getUtc7DateString } from '../../src/server/sim/schedule.js';
+import {
+  getHuntScheduleState,
+  getPlanktonRainState,
+  getUtc7DateString,
+} from '../../src/server/sim/schedule.js';
 import { SpatialHashGrid } from '../../src/server/sim/spatialGrid.js';
 
 function makeFish(overrides: Partial<LiveFish> & { id: number }): LiveFish {
@@ -29,6 +33,7 @@ function makeFish(overrides: Partial<LiveFish> & { id: number }): LiveFish {
     height: hb.height,
     points,
     peakPoints: overrides.peakPoints ?? points,
+    likes: overrides.likes ?? 0,
     shieldBroken: overrides.shieldBroken ?? true,
     dailyPtsFed: 0,
     dailyPtsDay: '2026-12-09',
@@ -41,22 +46,31 @@ function makeFish(overrides: Partial<LiveFish> & { id: number }): LiveFish {
     vy: overrides.vy ?? 0,
     nextSteerAt: createdAt + 5000,
     motionDirty: false,
+    steerTargetX: null,
+    steerTargetY: null,
+    steerUntil: 0,
+    dashUntil: 0,
+    dashCooldownUntil: 0,
+    lastEmoteAt: 0,
   };
 }
 
-describe('UTC+7 Hunting Schedule (AC-2)', () => {
-  it('activates hunting for exact 5 minutes at even UTC+7 hours including midnight rollover', () => {
+describe('UTC+7 Hunting Schedule (15m/2m) & Plankton Rain (5m/60s) (AC-2 / Spec 006)', () => {
+  it('activates hunting for exact 2 minutes every 15 minutes UTC+7 including :15/:30/:45 and midnight rollover', () => {
     const huntStart = Date.parse('2026-12-09T15:00:00.000Z'); // 22:00 UTC+7
     expect(getUtc7DateString(huntStart)).toBe('2026-12-09');
 
     const atStart = getHuntScheduleState(huntStart);
     expect(atStart.isHunting).toBe(true);
-    expect(atStart.huntEndsAt).toBe(huntStart + 5 * 60_000);
+    expect(atStart.huntEndsAt).toBe(huntStart + 2 * 60_000);
 
-    const atEnd = getHuntScheduleState(huntStart + 5 * 60_000);
+    const atEnd = getHuntScheduleState(huntStart + 2 * 60_000);
     expect(atEnd.isHunting).toBe(false);
     expect(atEnd.huntEndsAt).toBeNull();
-    expect(atEnd.nextHuntAt).toBe(Date.parse('2026-12-09T17:00:00.000Z'));
+    expect(atEnd.nextHuntAt).toBe(Date.parse('2026-12-09T15:15:00.000Z')); // 22:15 UTC+7
+
+    const quarterHour = Date.parse('2026-12-09T15:15:30.000Z'); // 22:15:30 UTC+7
+    expect(getHuntScheduleState(quarterHour).isHunting).toBe(true);
 
     const beforeMidnight = Date.parse('2026-12-09T16:59:30.000Z');
     expect(getUtc7DateString(beforeMidnight)).toBe('2026-12-09');
@@ -67,15 +81,56 @@ describe('UTC+7 Hunting Schedule (AC-2)', () => {
     expect(getHuntScheduleState(atMidnight).isHunting).toBe(true);
   });
 
-  it('honors DEV_MODE override for both forcing ON and forcing OFF during a natural hunt hour', () => {
-    const oddHour = Date.parse('2026-12-09T14:30:00.000Z'); // 21:30 UTC+7
-    expect(getHuntScheduleState(oddHour).isHunting).toBe(false);
-    const forcedOn = getHuntScheduleState(oddHour, { active: true, endsAt: oddHour + 60_000 });
-    expect(forcedOn.isHunting).toBe(true);
-    expect(forcedOn.huntEndsAt).toBe(oddHour + 60_000);
+  it('activates Plankton Rain for 60s every 5 minutes without colliding with :00/:15/:30/:45 hunts', () => {
+    // 22:00 UTC+7 (hunt slot) -> NEVER rain, nextRainAt = 22:05
+    const atHunt = Date.parse('2026-12-09T15:00:30.000Z');
+    const rHunt = getPlanktonRainState(atHunt);
+    expect(rHunt.active).toBe(false);
+    expect(rHunt.nextRainAt).toBe(Date.parse('2026-12-09T15:05:00.000Z'));
 
-    // Forced OFF suppresses even a natural UTC+7 even-hour hunt window
-    const naturalHunt = Date.parse('2026-12-09T15:02:00.000Z'); // 22:02 UTC+7
+    // 22:05:20 UTC+7 -> rain active for 60s, nextRainAt = 22:10
+    const atRain05 = Date.parse('2026-12-09T15:05:20.000Z');
+    const r05 = getPlanktonRainState(atRain05);
+    expect(r05.active).toBe(true);
+    expect(r05.endsAt).toBe(Date.parse('2026-12-09T15:06:00.000Z'));
+    expect(r05.nextRainAt).toBe(Date.parse('2026-12-09T15:10:00.000Z'));
+
+    // 22:10:10 UTC+7 -> rain active, nextRainAt skips 22:15 hunt and points to 22:20!
+    const atRain10 = Date.parse('2026-12-09T15:10:10.000Z');
+    const r10 = getPlanktonRainState(atRain10);
+    expect(r10.active).toBe(true);
+    expect(r10.nextRainAt).toBe(Date.parse('2026-12-09T15:20:00.000Z'));
+
+    // 22:15:10 UTC+7 (hunt slot) -> NEVER rain
+    expect(getPlanktonRainState(Date.parse('2026-12-09T15:15:10.000Z')).active).toBe(false);
+
+    // Dev override ON and OFF
+    const forcedOn = getPlanktonRainState(atHunt, {
+      active: true,
+      endsAt: atHunt + 60_000,
+      x: 1500,
+      y: 1000,
+    });
+    expect(forcedOn.active).toBe(true);
+    expect(forcedOn.x).toBe(1500);
+    const forcedOff = getPlanktonRainState(atRain10, {
+      active: false,
+      endsAt: null,
+      x: 1500,
+      y: 1000,
+    });
+    expect(forcedOff.active).toBe(false);
+  });
+
+  it('honors DEV_MODE override for both forcing ON and forcing OFF during a natural hunt hour', () => {
+    const peaceful = Date.parse('2026-12-09T14:12:00.000Z'); // 21:12 UTC+7
+    expect(getHuntScheduleState(peaceful).isHunting).toBe(false);
+    const forcedOn = getHuntScheduleState(peaceful, { active: true, endsAt: peaceful + 60_000 });
+    expect(forcedOn.isHunting).toBe(true);
+    expect(forcedOn.huntEndsAt).toBe(peaceful + 60_000);
+
+    // Forced OFF suppresses even a natural UTC+7 15-min hunt window
+    const naturalHunt = Date.parse('2026-12-09T15:01:00.000Z'); // 22:01 UTC+7
     expect(getHuntScheduleState(naturalHunt).isHunting).toBe(true);
     const forcedOff = getHuntScheduleState(naturalHunt, { active: false, endsAt: null });
     expect(forcedOff.isHunting).toBe(false);
@@ -141,6 +196,9 @@ describe('SpatialHashGrid accuracy & boundary cases (AC-3)', () => {
       '3:4',
       '5:6',
     ]);
+    // findFirstOverlap fast broadphase lookup for collectibles
+    expect(grid.findFirstOverlap(295, 300, 18, 18)?.id).toBe(1);
+    expect(grid.findFirstOverlap(1500, 1500, 18, 18)).toBeNull();
     expect(() => new SpatialHashGrid(0)).toThrow(RangeError);
   });
 });
@@ -282,15 +340,15 @@ describe('Combat engine rules & edge cases (AC-4)', () => {
     expect(res.eats.every((e) => e.predatorId === 1)).toBe(true);
 
     // 3-way knockback separation (mutation-proof check of stillOverlaps!):
-    // Tier 2 width = 67.2, height = 20.
+    // Tier 2 (points 5..19) width = 67.2, height = 20.
     // Initially: A(1000,1000) & B(1040,1015) overlap (dx=40<67.2, dy=15<20);
     //            B(1040,1015) & C(975,1030) overlap (dx=65<67.2, dy=15<20);
     //            A(1000,1000) & C(975,1030) do NOT overlap (dy=30>=20), so A never kills C!
     // After (A,B) bounce apart, B moves right to x≈1044.45 -> |B.x - C.x| ≈ 69.45 >= 67.2,
-    // so stillOverlaps MUST reject (B,C) and prevent B(50) from eating C(49).
-    const fishA = makeFish({ id: 10, points: 50, x: 1000, y: 1000, vx: 40, vy: 0 });
-    const fishB = makeFish({ id: 11, points: 50, x: 1040, y: 1015, vx: -40, vy: 0 });
-    const fishC = makeFish({ id: 12, points: 49, x: 975, y: 1030, vx: 0, vy: 0 });
+    // so stillOverlaps MUST reject (B,C) and prevent B(15) from eating C(14).
+    const fishA = makeFish({ id: 10, points: 15, x: 1000, y: 1000, vx: 40, vy: 0 });
+    const fishB = makeFish({ id: 11, points: 15, x: 1040, y: 1015, vx: -40, vy: 0 });
+    const fishC = makeFish({ id: 12, points: 14, x: 975, y: 1030, vx: 0, vy: 0 });
     const triRes = resolveHuntingTick([fishA, fishB, fishC], grid, new Map(), t0);
     expect(triRes.bounces).toEqual([[10, 11]]);
     expect(triRes.eats).toHaveLength(0);

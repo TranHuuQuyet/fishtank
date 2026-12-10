@@ -25,6 +25,7 @@ export const SCHEMA_SQL = `CREATE TABLE IF NOT EXISTS fish (
   height_lines INTEGER NOT NULL,
   points INTEGER NOT NULL DEFAULT 0,
   peak_points INTEGER NOT NULL DEFAULT 0,
+  likes INTEGER NOT NULL DEFAULT 0,
   shield_broken INTEGER NOT NULL DEFAULT 0,
   daily_pts_fed INTEGER NOT NULL DEFAULT 0,
   daily_pts_day TEXT NOT NULL,
@@ -74,6 +75,7 @@ export interface LiveFish {
   height: number;
   points: number;
   peakPoints: number;
+  likes: number;
   shieldBroken: boolean;
   dailyPtsFed: number;
   dailyPtsDay: string;
@@ -86,9 +88,29 @@ export interface LiveFish {
   vy: number;
   nextSteerAt: number;
   motionDirty: boolean;
+  steerTargetX: number | null;
+  steerTargetY: number | null;
+  steerUntil: number;
+  dashUntil: number;
+  dashCooldownUntil: number;
+  lastEmoteAt: number;
 }
 
-export type NewFishRecord = Omit<LiveFish, 'id' | 'width' | 'height' | 'nextSteerAt' | 'motionDirty'>;
+export type NewFishRecord = Omit<
+  LiveFish,
+  | 'id'
+  | 'width'
+  | 'height'
+  | 'likes'
+  | 'nextSteerAt'
+  | 'motionDirty'
+  | 'steerTargetX'
+  | 'steerTargetY'
+  | 'steerUntil'
+  | 'dashUntil'
+  | 'dashCooldownUntil'
+  | 'lastEmoteAt'
+>;
 
 export interface DeathLogInsert {
   readonly tokenHash: string;
@@ -107,6 +129,9 @@ export interface TickFishMutation {
   readonly points: number;
   readonly peakPoints: number;
   readonly shieldBroken: boolean;
+  readonly dailyPtsFed: number;
+  readonly dailyPtsDay: string;
+  readonly hungerUpdatedAt: number;
   readonly x: number;
   readonly y: number;
   readonly vx: number;
@@ -135,6 +160,7 @@ interface FishRow {
   height_lines: number;
   points: number;
   peak_points: number;
+  likes: number;
   shield_broken: number;
   daily_pts_fed: number;
   daily_pts_day: string;
@@ -215,6 +241,7 @@ function rowToLiveFish(row: FishRow): LiveFish {
     height: hb.height,
     points: row.points,
     peakPoints: row.peak_points,
+    likes: row.likes ?? 0,
     shieldBroken: row.shield_broken !== 0,
     dailyPtsFed: row.daily_pts_fed,
     dailyPtsDay: row.daily_pts_day,
@@ -227,6 +254,12 @@ function rowToLiveFish(row: FishRow): LiveFish {
     vy: row.vy,
     nextSteerAt: 0,
     motionDirty: false,
+    steerTargetX: null,
+    steerTargetY: null,
+    steerUntil: 0,
+    dashUntil: 0,
+    dashCooldownUntil: 0,
+    lastEmoteAt: 0,
   };
 }
 
@@ -263,6 +296,7 @@ export class FishRepository {
   private readonly stmtFindFishByRecovery: Database.Statement;
   private readonly stmtRotateTokenHash: Database.Statement;
   private readonly stmtRotateRecoveryHash: Database.Statement;
+  private readonly stmtIncrementLikes: Database.Statement;
 
   private readonly txInsertFishBatch: (records: readonly NewFishRecord[]) => number[];
   private readonly txApplyTick: (batch: TickMutationBatch) => void;
@@ -288,6 +322,12 @@ export class FishRepository {
     this.db.pragma('foreign_keys = ON');
     this.db.pragma('busy_timeout = 5000');
     this.db.exec(SCHEMA_SQL);
+
+    // Safe online migration for pre-Spec-005 SQLite files missing the `likes` column
+    const cols = this.db.pragma('table_info(fish)') as Array<{ readonly name: string }>;
+    if (!cols.some((c) => c.name === 'likes')) {
+      this.db.exec('ALTER TABLE fish ADD COLUMN likes INTEGER NOT NULL DEFAULT 0');
+    }
 
     this.stmtInsertFish = this.db.prepare(`
       INSERT INTO fish (
@@ -324,6 +364,9 @@ export class FishRepository {
       SET points = @points,
           peak_points = @peakPoints,
           shield_broken = @shieldBroken,
+          daily_pts_fed = @dailyPtsFed,
+          daily_pts_day = @dailyPtsDay,
+          hunger_updated_at = @hungerUpdatedAt,
           x = @x,
           y = @y,
           vx = @vx,
@@ -368,6 +411,7 @@ export class FishRepository {
     );
     this.stmtRotateTokenHash = this.db.prepare(`UPDATE fish SET token_hash = ? WHERE id = ?`);
     this.stmtRotateRecoveryHash = this.db.prepare(`UPDATE fish SET recovery_hash = ? WHERE id = ?`);
+    this.stmtIncrementLikes = this.db.prepare(`UPDATE fish SET likes = likes + 1 WHERE id = ?`);
 
     this.txInsertFishBatch = this.db.transaction((records: readonly NewFishRecord[]): number[] => {
       const ids: number[] = [];
@@ -388,6 +432,9 @@ export class FishRepository {
           points: f.points,
           peakPoints: f.peakPoints,
           shieldBroken: f.shieldBroken ? 1 : 0,
+          dailyPtsFed: f.dailyPtsFed,
+          dailyPtsDay: f.dailyPtsDay,
+          hungerUpdatedAt: f.hungerUpdatedAt,
           x: f.x,
           y: f.y,
           vx: f.vx,
@@ -585,6 +632,10 @@ export class FishRepository {
 
   rotateRecoveryHash(fishId: number, newRecoveryHash: string): void {
     this.stmtRotateRecoveryHash.run(newRecoveryHash, fishId);
+  }
+
+  incrementFishLikes(fishId: number): void {
+    this.stmtIncrementLikes.run(fishId);
   }
 
   close(): void {

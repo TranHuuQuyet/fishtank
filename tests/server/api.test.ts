@@ -9,6 +9,7 @@ import {
   type ApiErrorResponse,
   type CreateFishResponse,
   type HealthResponse,
+  type LikeFishResponse,
   type MeResponse,
   type RecoverResponse,
   type RotateRecoveryResponse,
@@ -100,6 +101,7 @@ describe('REST API, Rate Limiting & Hardened WebSocket Hub (AC-6, AC-7)', () => 
     // Dev routes return 404 when DEV_MODE=false
     expect((await inject({ method: 'POST', url: '/api/dev/seed', payload: { count: 5 } })).statusCode).toBe(404);
     expect((await inject({ method: 'POST', url: '/api/dev/hunt', payload: { active: true } })).statusCode).toBe(404);
+    expect((await inject({ method: 'POST', url: '/api/dev/rain', payload: { active: true } })).statusCode).toBe(404);
 
     // Oversized body (> 8KB) rejected with 413
     const hugeRes = await inject({
@@ -296,6 +298,23 @@ describe('REST API, Rate Limiting & Hardened WebSocket Hub (AC-6, AC-7)', () => 
       });
       expect(huntOff.statusCode).toBe(200);
       expect(huntOff.json<{ hunt: { isHunting: boolean } }>().hunt.isHunting).toBe(false);
+
+      // Toggle Plankton Rain ON and OFF cleanly
+      const rainOn = await devServer.app.inject({
+        method: 'POST',
+        url: '/api/dev/rain',
+        payload: { active: true, durationSec: 60 },
+      });
+      expect(rainOn.statusCode).toBe(200);
+      expect(rainOn.json<{ rain: { active: boolean } }>().rain.active).toBe(true);
+
+      const rainOff = await devServer.app.inject({
+        method: 'POST',
+        url: '/api/dev/rain',
+        payload: { active: false },
+      });
+      expect(rainOff.statusCode).toBe(200);
+      expect(rainOff.json<{ rain: { active: boolean } }>().rain.active).toBe(false);
     } finally {
       await devServer.stop();
       rmSync(devDir, { recursive: true, force: true });
@@ -550,6 +569,175 @@ describe('REST API, Rate Limiting & Hardened WebSocket Hub (AC-6, AC-7)', () => 
       for (const s of sockets) s.terminate();
       await advServer.stop();
       rmSync(wsDir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports POST /api/fish/:id/like (blocking self-like/duplicates) and authenticated WS steer/dash/emote with token revocation', async () => {
+    const inject = server.app.inject.bind(server.app);
+
+    // Create two players
+    const c1 = (
+      await inject({
+        method: 'POST',
+        url: '/api/fish',
+        headers: { 'cf-connecting-ip': '203.0.113.71' },
+        payload: { name: 'Cá Một', grid: '><(((*>' },
+      })
+    ).json<CreateFishResponse>();
+    const c2 = (
+      await inject({
+        method: 'POST',
+        url: '/api/fish',
+        headers: { 'cf-connecting-ip': '203.0.113.72' },
+        payload: { name: 'Cá Hai', grid: '>=<(*>' },
+      })
+    ).json<CreateFishResponse>();
+
+    // Self-like returns 400
+    const selfLike = await inject({
+      method: 'POST',
+      url: `/api/fish/${c1.fish.id}/like`,
+      headers: { 'x-player-token': c1.playerToken, 'cf-connecting-ip': '203.0.113.71' },
+    });
+    expect(selfLike.statusCode).toBe(400);
+
+    // Like from player 2 succeeds (200) and duplicate fails (400)
+    const okLike = await inject({
+      method: 'POST',
+      url: `/api/fish/${c1.fish.id}/like`,
+      headers: { 'x-player-token': c2.playerToken, 'cf-connecting-ip': '203.0.113.72' },
+    });
+    expect(okLike.statusCode).toBe(200);
+    expect(okLike.json<LikeFishResponse>().likes).toBe(1);
+
+    const dupLike = await inject({
+      method: 'POST',
+      url: `/api/fish/${c1.fish.id}/like`,
+      headers: { 'x-player-token': c2.playerToken, 'cf-connecting-ip': '203.0.113.72' },
+    });
+    expect(dupLike.statusCode).toBe(400);
+
+    // Forged X-Player-Token MUST NOT bypass IP-based like dedup (Critical Audit #1)
+    const forged1 = await inject({
+      method: 'POST',
+      url: `/api/fish/${c1.fish.id}/like`,
+      headers: { 'x-player-token': 'forged-token-alpha', 'cf-connecting-ip': '203.0.113.75' },
+    });
+    expect(forged1.statusCode).toBe(200);
+    expect(forged1.json<LikeFishResponse>().likes).toBe(2);
+
+    const forged2 = await inject({
+      method: 'POST',
+      url: `/api/fish/${c1.fish.id}/like`,
+      headers: { 'x-player-token': 'forged-token-beta', 'cf-connecting-ip': '203.0.113.75' },
+    });
+    expect(forged2.statusCode).toBe(400);
+
+    // Non-existent fish -> 404
+    const missingLike = await inject({
+      method: 'POST',
+      url: '/api/fish/999999/like',
+      headers: { 'cf-connecting-ip': '203.0.113.73' },
+    });
+    expect(missingLike.statusCode).toBe(404);
+
+    // Connect WS: test negative inputs first, then authenticated steer/dash/emote, then unmasked token revocation
+    const ws = new WebSocket(wsUrl);
+    const q = attachWsQueue(ws);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      await q.next(); // consume initial snapshot
+
+      // Unauthenticated dash/emote & malformed payloads must be safely ignored without closing socket
+      ws.send(JSON.stringify({ t: 'dash' }));
+      ws.send(JSON.stringify({ t: 'emote', emote: '!' }));
+      ws.send(JSON.stringify({ t: 'emote', emote: '<script>' }));
+      ws.send(JSON.stringify({ t: 'steer', x: null, y: 100 }));
+      ws.send(JSON.stringify({ t: 'ping', clientSentAt: 4242 }));
+      const unauthFrames = await q.tryDrain(140);
+      let sawPong = false;
+      for (const m of unauthFrames) {
+        if (m.isBinary) continue;
+        const parsed = JSON.parse(m.data.toString()) as WsServerMessage;
+        expect(parsed.t).not.toBe('dash');
+        expect(parsed.t).not.toBe('emote');
+        if (parsed.t === 'pong' && parsed.clientSentAt === 4242) sawPong = true;
+      }
+      expect(sawPong).toBe(true);
+
+      // Authenticate with player 1's token -> steer, dash, emote succeed
+      ws.send(JSON.stringify({ t: 'auth', token: c1.playerToken }));
+      ws.send(JSON.stringify({ t: 'steer', x: 1500, y: 1200 }));
+      ws.send(JSON.stringify({ t: 'dash' }));
+      ws.send(JSON.stringify({ t: 'emote', emote: '♥' }));
+
+      let sawDash = false;
+      let sawEmote = false;
+      const drained = await q.tryDrain(250);
+      for (const m of drained) {
+        if (m.isBinary) continue;
+        const parsed = JSON.parse(m.data.toString()) as WsServerMessage;
+        if (parsed.t === 'dash' && parsed.fishId === c1.fish.id) sawDash = true;
+        if (parsed.t === 'emote' && parsed.fishId === c1.fish.id && parsed.emote === '♥') {
+          sawEmote = true;
+        }
+      }
+      expect(sawDash).toBe(true);
+      expect(sawEmote).toBe(true);
+    } finally {
+      ws.terminate();
+    }
+
+    // Unmasked token revocation test on a fresh WS (ZERO prior emote/dash cooldown & well below 10 msg/s cap):
+    // Authenticate with c2.playerToken, revoke via /api/recover, confirm emote & dash are rejected by revocation,
+    // then re-auth with the new recovered token and confirm emote immediately broadcasts!
+    const ws2 = new WebSocket(wsUrl);
+    const q2 = attachWsQueue(ws2);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws2.once('open', () => resolve());
+        ws2.once('error', reject);
+      });
+      await q2.next(); // consume initial snapshot
+
+      ws2.send(JSON.stringify({ t: 'auth', token: c2.playerToken }));
+      await q2.tryDrain(60);
+
+      const rec2Res = await inject({
+        method: 'POST',
+        url: '/api/recover',
+        headers: { 'cf-connecting-ip': '203.0.113.74' },
+        payload: { recoveryCode: c2.recoveryCode },
+      });
+      expect(rec2Res.statusCode).toBe(200);
+      const rec2 = rec2Res.json<RecoverResponse>();
+      expect(rec2.playerToken).toBeTruthy();
+
+      ws2.send(JSON.stringify({ t: 'emote', emote: '!' }));
+      ws2.send(JSON.stringify({ t: 'dash' }));
+      const afterRevoke = await q2.tryDrain(140);
+      for (const m of afterRevoke) {
+        if (m.isBinary) continue;
+        const parsed = JSON.parse(m.data.toString()) as WsServerMessage;
+        expect(parsed.t).not.toBe('emote');
+        expect(parsed.t).not.toBe('dash');
+      }
+
+      // Re-authenticating with the new recovered token immediately restores emote (proving cooldown was NOT masking rejection!)
+      ws2.send(JSON.stringify({ t: 'auth', token: rec2.playerToken! }));
+      ws2.send(JSON.stringify({ t: 'emote', emote: '!' }));
+      const afterReauth = await q2.tryDrain(200);
+      const sawReauthEmote = afterReauth.some((m) => {
+        if (m.isBinary) return false;
+        const parsed = JSON.parse(m.data.toString()) as WsServerMessage;
+        return parsed.t === 'emote' && parsed.fishId === c2.fish.id && parsed.emote === '!';
+      });
+      expect(sawReauthEmote).toBe(true);
+    } finally {
+      ws2.terminate();
     }
   });
 });

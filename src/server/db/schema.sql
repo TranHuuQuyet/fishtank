@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS fish (
   height_lines INTEGER NOT NULL,
   points INTEGER NOT NULL DEFAULT 0,
   peak_points INTEGER NOT NULL DEFAULT 0,
+  likes INTEGER NOT NULL DEFAULT 0,
   shield_broken INTEGER NOT NULL DEFAULT 0,
   daily_pts_fed INTEGER NOT NULL DEFAULT 0,
   daily_pts_day TEXT NOT NULL,
